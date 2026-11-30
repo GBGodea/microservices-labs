@@ -1,13 +1,15 @@
 @startuml c2-user
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: User Service — контейнеры
+title User Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Вход по телефону, профиль, согласия, удаление аккаунта")
 Person(operator, "Оператор", "Поддержка: карточка пользователя, блокировки")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
+  Container(app, "Мобильное приложение", "iOS / Android", "Клиент API платформы")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "Маршрутизация, проверка JWT по JWKS, квоты на вход по OTP")
 
   Boundary(user_svc, "User Service", $type="service") {
@@ -27,8 +29,10 @@ System_Boundary(platform, "Платформа аренды самокатов") 
 
 System_Ext(sms, "SMS-шлюз", "Доставка OTP-кодов")
 
-Rel(rider, gateway, "Вход, профиль", "HTTPS/JSON")
-Rel(operator, gateway, "Админ-API", "HTTPS/JSON")
+Rel(rider, app, "Использует мобильное приложение")
+Rel(app, gateway, "Вход, профиль", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Админ-API", "HTTPS/JSON")
 Rel(gateway, user_api, "Маршруты /api/v1/auth, /api/v1/users, /admin/v1/users; JWKS", "HTTPS/JSON")
 Rel(trip_worker, user_api, "GET /internal/v1/users/{userId}/rental-eligibility", "HTTPS/JSON, mTLS")
 Rel(other_apis, user_api, "GET /.well-known/jwks.json (кеш 5 мин)", "HTTPS/JSON, mTLS")

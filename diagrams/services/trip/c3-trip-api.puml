@@ -5,6 +5,7 @@ title C4 — C3: Trip API (Trip Service)
 LAYOUT_TOP_DOWN()
 
 Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT пользователя/оператора, квоты")
+System_Ext(idp, "Корпоративный OIDC IdP", "JWKS для JWT операторов")
 Container(user_api, "User API", "Kotlin, Spring Boot", "/.well-known/jwks.json")
 Container(billing_recon, "Billing Reconciliation Worker", "Kotlin, Spring Boot", "Сверка осиротевших hold")
 
@@ -23,16 +24,15 @@ Container_Boundary(trip_api, "Trip API") {
   Component(read_repo, "Trip Read Repository", "Spring JDBC", "Точечные чтения — primary; история и поиск — реплика")
 }
 
-ContainerDb(trip_db, "Trip DB", "PostgreSQL primary", "trip, user_active_trip, trip_operation, saga_step, idempotency_record")
-ContainerDb(trip_db_ro, "Trip DB (read replica)", "PostgreSQL async replica", "История пользователя, admin-поиск")
-Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Исполняет saga_step")
+ContainerDb(trip_db, "Trip DB", "PostgreSQL", "trip, user_active_trip, trip_operation, saga_step, idempotency_record")
 
 Rel(gateway, sec, "Запросы /api/v1/trips/~*~*, /admin/v1/trips/~*~*, /admin/v1/trip-reviews/~*~*", "HTTPS/JSON")
 Rel(billing_recon, sec, "GET /internal/v1/trips/{tripId}", "HTTPS/JSON, mTLS")
+Rel(sec, idp, "Получает JWKS для проверки JWT операторов", "HTTPS")
 Rel(sec, user_api, "Обновление JWKS (кеш 5 мин; неизвестный kid — сразу, не чаще раза в 30 с)", "HTTPS")
 Rel(sec, cmd_ctrl, "Аутентифицированные команды")
 Rel(sec, query_ctrl, "Аутентифицированные чтения")
-Rel(sec, admin_ctrl, "Роли OPERATOR / SUPPORT / ADMIN")
+Rel(sec, admin_ctrl, "Проверка роли и города; FINANCE читает поездки")
 Rel(sec, internal_ctrl, "mTLS-идентичность в allowlist")
 Rel(cmd_ctrl, idem, "Проверяет ключ")
 Rel(admin_ctrl, idem, "Проверяет ключ")
@@ -50,9 +50,7 @@ Rel(query_ctrl, read_repo, "Чтения")
 Rel(admin_ctrl, read_repo, "Поиск, карточка, очередь разбора")
 Rel(internal_ctrl, read_repo, "Поездка по PK (primary)")
 Rel(write_repo, trip_db, "INSERT/UPDATE", "SQL, PgBouncer")
-Rel(read_repo, trip_db, "Поездка/операция по PK", "SQL")
-Rel(read_repo, trip_db_ro, "История, поиск", "SQL")
-Rel(trip_worker, trip_db, "Забирает шаги (SKIP LOCKED)", "SQL")
+Rel(read_repo, trip_db, "Карточки и операции: primary; история и поиск: read replica", "SQL")
 
 SHOW_LEGEND()
 @enduml

@@ -116,13 +116,7 @@
 
 ## Итоговая архитектурная схема C4
 
-Место Photo Service среди остальных сервисов показано на общих C2 в [ADR-001](ADR-001-decomposition.md#итоговая-архитектурная-схема-c4).
-
-Уровень **C2** — контейнеры Photo Service, его хранилища и соседи:
-
-![C2 Photo Service](../../diagrams/rendered/services/photo/c2-photo.svg)
-
-Исходник: [c2-photo.puml](../../diagrams/services/photo/c2-photo.puml).
+Photo API, Photo Processing Worker, Photo DB и объектное хранилище входят в общую границу платформы. [C2 платформы](../../diagrams/rendered/c4-containers.svg)
 
 Уровень **C3, Photo API** — сессии загрузки, `complete`, ссылки просмотра, внутренний и admin API:
 

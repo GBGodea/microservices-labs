@@ -29,8 +29,6 @@ Container_Boundary(fleet_api, "Fleet API") {
 ContainerDb(fleet_db, "Fleet DB", "PostgreSQL", "Через PgBouncer (transaction pooling)")
 Container(telemetry_api, "Telemetry API", "Kotlin, Spring Boot", "GET /internal/v1/scooters/{id}/location; сам вызывает Fleet за cityId")
 Container(photo_api, "Photo API", "Kotlin, Spring Boot", "GET /internal/v1/photos/{photoId}")
-Container(cdc, "Outbox CDC", "Kafka Connect + Debezium", "Публикует outbox в Kafka")
-Container(cmd_worker, "Fleet Command Worker", "Kotlin, MQTT client", "Забирает очередь команд")
 
 Rel(gateway, security, "public/admin запросы", "HTTPS/JSON, JWT")
 Rel(trip_worker, security, "internal запросы", "HTTPS/JSON, mTLS")
@@ -68,8 +66,6 @@ Rel(damage_svc, outbox, "ScooterAvailabilityChanged", "вызов")
 Rel(repos, fleet_db, "Чтение/запись", "SQL")
 Rel(outbox, fleet_db, "INSERT outbox_event", "SQL")
 Rel(security, fleet_db, "idempotency_record", "SQL")
-Rel(cdc, fleet_db, "Читает WAL outbox_event", "logical replication")
-Rel(cmd_worker, fleet_db, "LISTEN fleet_command_ready, SKIP LOCKED", "SQL")
 
 SHOW_LEGEND()
 @enduml

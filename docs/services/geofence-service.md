@@ -16,11 +16,11 @@
 3. **Опубликованная версия неизменяема**; каждая проверка фиксирует `policyVersion`/`zoneVersionId`, поэтому изменение зон не переписывает прошлые решения.
 4. **Презумпция в пользу пользователя.** Нарушение считается доказанным, только если весь круг неопределённости радиусом `accuracyM` лежит в запрещённой области; неточное или устаревшее измерение даёт `NEED_REMEASURE`, а не штраф.
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Geofence Service](../../diagrams/rendered/services/geofence/c2-geofence.svg)
+Фрагмент общей C2 показывает контейнеры Geofence Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/geofence/c2-geofence.puml)
 
-Исходник: [c2-geofence.puml](../../diagrams/services/geofence/c2-geofence.puml).
+![Контейнеры и связи Geofence Service](../../diagrams/rendered/services/geofence/c2-geofence.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |

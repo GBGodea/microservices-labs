@@ -22,7 +22,6 @@ Container_Boundary(event_worker, "Fleet Event Worker") {
 }
 
 ContainerDb(fleet_db, "Fleet DB", "PostgreSQL", "scooter_last_measurement, scooter, damage_report_photo, inbox, outbox")
-Container(cdc, "Outbox CDC", "Kafka Connect + Debezium", "fleet.scooter-availability.v1")
 
 Rel(kafka, telemetry_consumer, "LocationObserved", "Kafka: telemetry.location.v1")
 Rel(kafka, photo_consumer, "PhotoValidated / PhotoRejected", "Kafka: photo.status.v1")
@@ -47,7 +46,6 @@ Rel(offline, fleet_db, "Поиск молчащих, advisory lock", "SQL")
 Rel(inbox, fleet_db, "INSERT ... ON CONFLICT DO NOTHING", "SQL")
 Rel(photo_projector, fleet_db, "UPSERT проекции, UPDATE damage_report_photo", "SQL")
 Rel(outbox, fleet_db, "INSERT outbox_event", "SQL")
-Rel(cdc, fleet_db, "Читает WAL outbox_event", "logical replication")
 
 SHOW_LEGEND()
 @enduml

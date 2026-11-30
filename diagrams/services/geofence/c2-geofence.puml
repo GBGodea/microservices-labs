@@ -1,12 +1,13 @@
 @startuml c2-geofence
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Geofence Service — контейнеры
+title Geofence Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(operator, "Оператор", "GEO_MANAGER: черновики, валидация и публикация версий зон")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT оператора, роли, квоты; /admin/v1/geofence*")
   Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Шаги проверки старта и парковки в durable saga")
   Container(billing_api, "Billing API", "Kotlin, Spring Boot", "Обжалования штрафов: читает свидетельство нарушения")
@@ -22,7 +23,8 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "geofence.version.v1 (6 партиций, compact)")
 }
 
-Rel(operator, gateway, "Управляет версиями зон", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Управляет версиями зон", "HTTPS/JSON")
 Rel(gateway, geo_api, "/admin/v1/geofences, /admin/v1/geofence-versions", "HTTPS/JSON, JWT оператора")
 Rel(trip_worker, geo_api, "POST /internal/v1/geo-checks/start, /finish; GET /geo-checks/{id}", "HTTPS/JSON, mTLS")
 Rel(billing_api, geo_api, "GET /internal/v1/violation-evidence/{id} (обжалование)", "HTTPS/JSON, mTLS")

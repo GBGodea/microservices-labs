@@ -33,11 +33,11 @@
 
 Все они условные.
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Fleet Service](../../diagrams/rendered/services/fleet/c2-fleet.svg)
+Фрагмент общей C2 показывает контейнеры Fleet Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/fleet/c2-fleet.puml)
 
-Исходник: [c2-fleet.puml](../../diagrams/services/fleet/c2-fleet.puml).
+![Контейнеры и связи Fleet Service](../../diagrams/rendered/services/fleet/c2-fleet.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика | Мин. реплик |
 |---|---|---|---|---|

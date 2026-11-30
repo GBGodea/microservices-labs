@@ -96,7 +96,7 @@ Telemetry обеспечивает фактические подписанные
 
 ## 4. Границы сервисов и данные
 
-Сводный каталог: [service-catalog.md](service-catalog.md). У каждого сервиса есть детальный документ: C2 сервиса, C3 каждого контейнера, полное API, схема хранения с индексами и шардированием. Ссылки — в таблице раздела 4.1. Общие правила API и событий — в [api-conventions.md](api-conventions.md).
+Каталог описывает границы девяти сервисов. В документах владельцев приведены C3 для API и воркеров, контракты, данные и масштабирование. [Каталог сервисов](service-catalog.md) · [Общие правила API и событий](api-conventions.md)
 
 | Основная сущность | Единственный владелец записи | Допустимые копии |
 | --- | --- | --- |
@@ -114,35 +114,66 @@ Telemetry обеспечивает фактические подписанные
 
 Внутри сервиса применяются локальные ACID-транзакции. Между сервисами — конечные автоматы, повторяемые шаги и компенсации. Распределённой транзакции с устройством и PSP нет.
 
-### 4.1. Контейнеры (C4, уровень 2) и компоненты (уровень 3)
+### 4.1. Архитектура C4
 
-Сервис в C4 — это группа контейнеров: API, отдельные workers и хранилища. **Workers — самостоятельные контейнеры** (отдельные deployment). У них своё масштабирование и свои отказы: например, остановка Billing Settlement Worker не мешает авторизации в Billing API. Поэтому для каждого worker есть отдельная C3-диаграмма.
+| Уровень | Что показано | Диаграмма |
+| --- | --- | --- |
+| C1 · System Context | Платформа аренды, её пользователи и внешние системы | [Контекст платформы](#c1-контекст-платформы) |
+| C2 · Container | Вся платформа в одной границе. Клиентские приложения, Gateway, API и воркеры девяти сервисов, хранилища и брокеры | [Контейнеры платформы](#c2-контейнеры-платформы) |
+| C3 · Component | Компоненты отдельных контейнеров и их прямые связи | [Две схемы Trip Service](#c3-компоненты-trip-api-и-trip-saga-worker) · [Все 18 диаграмм](#диаграммы-по-сервисам) |
+| C4 · Code | Проект классов компонента Saga Step Executor из Trip Saga Worker | [Код компонента](#c4-код-saga-step-executor) |
 
-Ниже три системные проекции уровня C2.
+#### C1. Контекст платформы
 
-Синхронные взаимодействия, устройства и загрузка фото ([исходник](../diagrams/c4-containers.puml)):
+![C1. Пользователи и внешние системы платформы](../diagrams/rendered/c4-context.svg)
 
-![C4 Containers](../diagrams/rendered/c4-containers.svg)
+[Открыть SVG](../diagrams/rendered/c4-context.svg) · [Исходник PlantUML](../diagrams/c4-context.puml)
 
-Событийные потоки — топики Kafka, производители и потребители по контейнерам ([исходник](../diagrams/c4-events.puml)):
+#### C2. Контейнеры платформы
 
-![C4 Events](../diagrams/rendered/c4-events.svg)
+![C2. Контейнеры платформы аренды самокатов](../diagrams/rendered/c4-containers.svg)
 
-Владение данными и Outbox CDC ([исходник](../diagrams/c4-data.puml)):
+[Открыть SVG](../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../diagrams/c4-containers.puml)
 
-![C4 Data](../diagrams/rendered/c4-data.svg)
+Связи C2 раскрыты в дополнительных схемах событий, хранения и [контейнеров по сервисам](#диаграммы-по-сервисам). [Производители, топики и потребители Kafka](../diagrams/rendered/c4-events.svg) · [Хранилища и Outbox CDC](../diagrams/rendered/c4-data.svg)
 
-| Сервис | Контейнеры | C2 и C3 | Детальное API и хранение |
-| --- | --- | --- | --- |
-| User | User API, User Worker | [C2](../diagrams/rendered/services/user/c2-user.svg) · [C3 API](../diagrams/rendered/services/user/c3-user-api.svg) · [C3 Worker](../diagrams/rendered/services/user/c3-user-worker.svg) | [user-service.md](services/user-service.md) |
-| Fleet | Fleet API, Fleet Command Worker, Fleet Event Worker | [C2](../diagrams/rendered/services/fleet/c2-fleet.svg) · [C3 API](../diagrams/rendered/services/fleet/c3-fleet-api.svg) · [C3 Command Worker](../diagrams/rendered/services/fleet/c3-fleet-command-worker.svg) · [C3 Event Worker](../diagrams/rendered/services/fleet/c3-fleet-event-worker.svg) | [fleet-service.md](services/fleet-service.md) |
-| Telemetry | Telemetry Ingestor, Telemetry API | [C2](../diagrams/rendered/services/telemetry/c2-telemetry.svg) · [C3 Ingestor](../diagrams/rendered/services/telemetry/c3-telemetry-ingestor.svg) · [C3 API](../diagrams/rendered/services/telemetry/c3-telemetry-api.svg) | [telemetry-service.md](services/telemetry-service.md) |
-| Discovery | Discovery API, Discovery Projector | [C2](../diagrams/rendered/services/discovery/c2-discovery.svg) · [C3 API](../diagrams/rendered/services/discovery/c3-discovery-api.svg) · [C3 Projector](../diagrams/rendered/services/discovery/c3-discovery-projector.svg) | [discovery-service.md](services/discovery-service.md) |
-| Trip | Trip API, Trip Saga Worker | [C2](../diagrams/rendered/services/trip/c2-trip.svg) · [C3 API](../diagrams/rendered/services/trip/c3-trip-api.svg) · [C3 Saga Worker](../diagrams/rendered/services/trip/c3-trip-saga-worker.svg) | [trip-service.md](services/trip-service.md) |
-| Pricing | Pricing API | [C2](../diagrams/rendered/services/pricing/c2-pricing.svg) · [C3 API](../diagrams/rendered/services/pricing/c3-pricing-api.svg) | [pricing-service.md](services/pricing-service.md) |
-| Billing | Billing API, Billing Settlement Worker, Billing Reconciliation Worker | [C2](../diagrams/rendered/services/billing/c2-billing.svg) · [C3 API](../diagrams/rendered/services/billing/c3-billing-api.svg) · [C3 Settlement](../diagrams/rendered/services/billing/c3-billing-settlement-worker.svg) · [C3 Reconciliation](../diagrams/rendered/services/billing/c3-billing-reconciliation-worker.svg) | [billing-service.md](services/billing-service.md) |
-| Geofence | Geofence API | [C2](../diagrams/rendered/services/geofence/c2-geofence.svg) · [C3 API](../diagrams/rendered/services/geofence/c3-geofence-api.svg) | [geofence-service.md](services/geofence-service.md) |
-| Photo | Photo API, Photo Processing Worker | [C2](../diagrams/rendered/services/photo/c2-photo.svg) · [C3 API](../diagrams/rendered/services/photo/c3-photo-api.svg) · [C3 Processing Worker](../diagrams/rendered/services/photo/c3-photo-processing-worker.svg) | [photo-service.md](services/photo-service.md) |
+#### C3. Компоненты Trip API и Trip Saga Worker
+
+Trip API принимает команду завершения от Gateway. Компонент Finish Trip Handler записывает операцию и первый шаг в Trip DB.
+
+![C3. Trip API](../diagrams/rendered/services/trip/c3-trip-api.svg)
+
+[Открыть SVG](../diagrams/rendered/services/trip/c3-trip-api.svg) · [Исходник PlantUML](../diagrams/services/trip/c3-trip-api.puml)
+
+Trip Saga Worker забирает шаг из Trip DB, обращается к Fleet и Geofence и фиксирует результат. На схеме видны компоненты, отвечающие за выбор и исполнение шагов, обращения к соседям и запись событий.
+
+![C3. Trip Saga Worker](../diagrams/rendered/services/trip/c3-trip-saga-worker.svg)
+
+[Открыть SVG](../diagrams/rendered/services/trip/c3-trip-saga-worker.svg) · [Исходник PlantUML](../diagrams/services/trip/c3-trip-saga-worker.puml)
+
+#### C4. Код Saga Step Executor
+
+Saga Step Executor с предыдущей C3 раскрыт как проект классов Kotlin. Схема показывает, как диспетчер исполняет попытку шага, а фиксация результата проверяет захват, сохраняет переход и планирует повтор при необходимости.
+
+![C4. Классы компонента Saga Step Executor](../diagrams/rendered/services/trip/c4-saga-step-executor.svg)
+
+[Открыть SVG](../diagrams/rendered/services/trip/c4-saga-step-executor.svg) · [Исходник PlantUML](../diagrams/services/trip/c4-saga-step-executor.puml)
+
+Операции, схемы данных, коды ошибок и ссылки для опроса статуса поездки описаны в [OpenAPI Trip Service](openapi/trip.yaml). Публикация `TripEnded`, входящие события и исходящие RPC описаны в [контракте Trip Service](services/trip-service.md#3-api).
+
+#### Диаграммы по сервисам
+
+| Сервис | Контейнеры | Фрагмент общей C2 | Диаграммы C3 | Детальное API и хранение |
+| --- | --- | --- | --- | --- |
+| User | User API, User Worker | [Контейнеры и связи](../diagrams/rendered/services/user/c2-user.svg) | [C3 API](../diagrams/rendered/services/user/c3-user-api.svg) · [C3 Worker](../diagrams/rendered/services/user/c3-user-worker.svg) | [user-service.md](services/user-service.md) |
+| Fleet | Fleet API, Fleet Command Worker, Fleet Event Worker | [Контейнеры и связи](../diagrams/rendered/services/fleet/c2-fleet.svg) | [C3 API](../diagrams/rendered/services/fleet/c3-fleet-api.svg) · [C3 Command Worker](../diagrams/rendered/services/fleet/c3-fleet-command-worker.svg) · [C3 Event Worker](../diagrams/rendered/services/fleet/c3-fleet-event-worker.svg) | [fleet-service.md](services/fleet-service.md) |
+| Telemetry | Telemetry Ingestor, Telemetry API | [Контейнеры и связи](../diagrams/rendered/services/telemetry/c2-telemetry.svg) | [C3 Ingestor](../diagrams/rendered/services/telemetry/c3-telemetry-ingestor.svg) · [C3 API](../diagrams/rendered/services/telemetry/c3-telemetry-api.svg) | [telemetry-service.md](services/telemetry-service.md) |
+| Discovery | Discovery API, Discovery Projector | [Контейнеры и связи](../diagrams/rendered/services/discovery/c2-discovery.svg) | [C3 API](../diagrams/rendered/services/discovery/c3-discovery-api.svg) · [C3 Projector](../diagrams/rendered/services/discovery/c3-discovery-projector.svg) | [discovery-service.md](services/discovery-service.md) |
+| Trip | Trip API, Trip Saga Worker | [Контейнеры и связи](../diagrams/rendered/services/trip/c2-trip.svg) | [C3 API](../diagrams/rendered/services/trip/c3-trip-api.svg) · [C3 Saga Worker](../diagrams/rendered/services/trip/c3-trip-saga-worker.svg) | [trip-service.md](services/trip-service.md) |
+| Pricing | Pricing API | [Контейнеры и связи](../diagrams/rendered/services/pricing/c2-pricing.svg) | [C3 API](../diagrams/rendered/services/pricing/c3-pricing-api.svg) | [pricing-service.md](services/pricing-service.md) |
+| Billing | Billing API, Billing Settlement Worker, Billing Reconciliation Worker | [Контейнеры и связи](../diagrams/rendered/services/billing/c2-billing.svg) | [C3 API](../diagrams/rendered/services/billing/c3-billing-api.svg) · [C3 Settlement](../diagrams/rendered/services/billing/c3-billing-settlement-worker.svg) · [C3 Reconciliation](../diagrams/rendered/services/billing/c3-billing-reconciliation-worker.svg) | [billing-service.md](services/billing-service.md) |
+| Geofence | Geofence API | [Контейнеры и связи](../diagrams/rendered/services/geofence/c2-geofence.svg) | [C3 API](../diagrams/rendered/services/geofence/c3-geofence-api.svg) | [geofence-service.md](services/geofence-service.md) |
+| Photo | Photo API, Photo Processing Worker | [Контейнеры и связи](../diagrams/rendered/services/photo/c2-photo.svg) | [C3 API](../diagrams/rendered/services/photo/c3-photo-api.svg) · [C3 Processing Worker](../diagrams/rendered/services/photo/c3-photo-processing-worker.svg) | [photo-service.md](services/photo-service.md) |
 
 ### 4.2. Хранение данных: почему PostgreSQL, индексы, партиционирование, шардирование
 
@@ -395,7 +426,7 @@ API Gateway, брокеры и хранилища тоже являются об
 
 - [Microsoft: анализ предметной области и bounded contexts](https://learn.microsoft.com/en-us/azure/architecture/microservices/model/domain-analysis) — принцип границ по бизнес-возможностям. Конкретные границы самокатного сервиса являются решением этой лабораторной.
 - [C4: System Context](https://c4model.com/diagrams/system-context) и [Container](https://c4model.com/diagrams/container) — уровни представления системы и её приложений/хранилищ.
-- [C4: Component](https://c4model.com/diagrams/component) — уровень 3: устройство отдельного контейнера.
+- Компоненты одного контейнера и устройство одного компонента. [C4 Component](https://c4model.com/diagrams/component) · [C4 Code](https://c4model.com/diagrams/code)
 - [C4-PlantUML](https://github.com/plantuml-stdlib/C4-PlantUML) — обозначения и встроенные include для исходников схем.
 - [PostgreSQL: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) и [Index Types](https://www.postgresql.org/docs/current/indexes-types.html) — декларативное партиционирование, B-tree/BRIN/GiST.
 - [Debezium Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html) — публикация outbox через CDC.

@@ -7,18 +7,22 @@
 | --- | --- |
 | Анализ области, bounded contexts, взаимодействия, нагрузка и риски | [Отчёт](docs/lab-01.md) |
 | Каталог девяти микросервисов (сводка) | [service-catalog.md](docs/service-catalog.md) |
-| Детальное описание каждого сервиса: C2, C3 каждого контейнера, API, данные, масштабирование | [docs/services/](docs/services/) |
+| Компоненты, API, данные и масштабирование девяти сервисов | [docs/services/](docs/services/) |
+| HTTP-контракт Trip Service, 13 операций | [OpenAPI 3.1](docs/openapi/trip.yaml) · [описание и сценарии](docs/services/trip-service.md#3-api) |
+| Событие завершения поездки для Billing | [JSON Schema TripEnded](docs/events/trip-ended.schema.json) |
 | Общие соглашения API, каталог топиков Kafka и MQTT | [api-conventions.md](docs/api-conventions.md) |
 | Хранение данных: почему PostgreSQL, индексы, партиционирование, шардирование, HA | [data-storage.md](docs/data-storage.md) |
 | ADR-001: декомпозиция, альтернативы и последствия | [ADR-001](docs/adr/ADR-001-decomposition.md) |
 | ADR-002: выбор хранилищ | [ADR-002](docs/adr/ADR-002-storage.md) |
 | ADR-003: фотофиксация и хранение фото | [ADR-003](docs/adr/ADR-003-photo-evidence.md) |
 | Context Map | [SVG](diagrams/rendered/context-map.svg) · [исходник](diagrams/context-map.puml) |
-| C4, уровень 1: окружение системы | [SVG](diagrams/rendered/c4-context.svg) · [исходник](diagrams/c4-context.puml) |
-| C4, уровень 2: все контейнеры и синхронные связи | [SVG](diagrams/rendered/c4-containers.svg) · [исходник](diagrams/c4-containers.puml) |
-| C4, уровень 2: асинхронные связи через Kafka | [SVG](diagrams/rendered/c4-events.svg) · [исходник](diagrams/c4-events.puml) |
-| C4, уровень 2: владение хранилищами | [SVG](diagrams/rendered/c4-data.svg) · [исходник](diagrams/c4-data.puml) |
-| C4, уровни 2–3 по сервисам: C2 сервиса и C3 каждого контейнера (API и каждого worker); встроены в документы сервисов [docs/services/](docs/services/) | SVG: [diagrams/rendered/services/](diagrams/rendered/services/)`<сервис>/` · исходники: [diagrams/services/](diagrams/services/)`<сервис>/` · сводная таблица ссылок: [§4.1 отчёта](docs/lab-01.md#41-контейнеры-c4-уровень-2-и-компоненты-уровень-3) |
+| C1. Контекст платформы | [SVG](diagrams/rendered/c4-context.svg) · [PlantUML](diagrams/c4-context.puml) |
+| C2. Контейнеры всей платформы | [SVG](diagrams/rendered/c4-containers.svg) · [PlantUML](diagrams/c4-containers.puml) |
+| C3. Компоненты 18 контейнеров | [Указатель диаграмм](docs/lab-01.md#41-архитектура-c4) · [Trip API](diagrams/rendered/services/trip/c3-trip-api.svg) · [Trip Saga Worker](diagrams/rendered/services/trip/c3-trip-saga-worker.svg) |
+| C4. Устройство компонента Saga Step Executor | [SVG](diagrams/rendered/services/trip/c4-saga-step-executor.svg) · [PlantUML](diagrams/services/trip/c4-saga-step-executor.puml) |
+| Контейнеры и связи по сервисам · фрагменты общей C2 | [Указатель](docs/lab-01.md#диаграммы-по-сервисам) |
+| Производители, топики и потребители Kafka | [SVG](diagrams/rendered/c4-events.svg) · [PlantUML](diagrams/c4-events.puml) |
+| Хранилища и Outbox CDC | [SVG](diagrams/rendered/c4-data.svg) · [PlantUML](diagrams/c4-data.puml) |
 | Запуск поездки (sequence) | [SVG](diagrams/rendered/trip-start-sequence.svg) · [исходник](diagrams/trip-start-sequence.puml) |
 | Завершение поездки с фото (sequence) | [SVG](diagrams/rendered/trip-finish-sequence.svg) · [исходник](diagrams/trip-finish-sequence.puml) |
 | Отрендеренные SVG всех схем | [diagrams/rendered/](diagrams/rendered/) |

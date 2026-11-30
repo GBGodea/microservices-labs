@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TripEnded",
+  "description": "Конверт сообщения trip.lifecycle.v1. Ключ Kafka равен payload.tripId, заголовки передают eventType и traceparent.",
+  "type": "object",
+  "required": [
+    "eventId", "eventType", "schemaVersion", "aggregateType", "aggregateId",
+    "aggregateVersion", "occurredAt", "producer", "correlationId", "causationId", "payload"
+  ],
+  "properties": {
+    "eventId": { "$ref": "#/$defs/uuidV7" },
+    "eventType": { "const": "TripEnded" },
+    "schemaVersion": { "type": "integer", "minimum": 1 },
+    "aggregateType": { "const": "Trip" },
+    "aggregateId": {
+      "$ref": "#/$defs/uuidV7",
+      "description": "Совпадает с payload.tripId."
+    },
+    "aggregateVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Версия поездки после перехода в ENDED."
+    },
+    "occurredAt": { "$ref": "#/$defs/utcTimestamp" },
+    "producer": { "const": "trip-saga-worker" },
+    "correlationId": {
+      "$ref": "#/$defs/uuidV7",
+      "description": "Идентификатор операции завершения."
+    },
+    "causationId": {
+      "$ref": "#/$defs/uuidV7",
+      "description": "Идентификатор события устройства или запроса оператора, подтвердившего завершение."
+    },
+    "payload": { "$ref": "#/$defs/payload" }
+  },
+  "$defs": {
+    "uuidV7": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "nullableUuid": { "anyOf": [{ "$ref": "#/$defs/uuidV7" }, { "type": "null" }] },
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "tripId", "userId", "scooterId", "cityId", "startedAt", "endedAt", "finishRequestedAt",
+        "durationSec", "tariffSnapshot", "authorizationId", "startCheckId",
+        "finishCheck", "parkingPhoto", "endReason"
+      ],
+      "properties": {
+        "tripId": { "$ref": "#/$defs/uuidV7" },
+        "userId": { "$ref": "#/$defs/uuidV7" },
+        "scooterId": { "$ref": "#/$defs/uuidV7" },
+        "cityId": { "$ref": "#/$defs/uuidV7" },
+        "startedAt": { "$ref": "#/$defs/utcTimestamp" },
+        "endedAt": { "$ref": "#/$defs/utcTimestamp" },
+        "finishRequestedAt": {
+          "$ref": "#/$defs/utcTimestamp",
+          "description": "Момент принятия команды завершения, используемый для ограничения начисления."
+        },
+        "durationSec": { "type": "integer", "minimum": 0 },
+        "tariffSnapshot": { "$ref": "#/$defs/tariffSnapshot" },
+        "authorizationId": { "$ref": "#/$defs/uuidV7" },
+        "startCheckId": { "$ref": "#/$defs/uuidV7" },
+        "finishCheck": { "$ref": "#/$defs/finishCheck" },
+        "parkingPhoto": { "$ref": "#/$defs/parkingPhoto" },
+        "endReason": {
+          "type": "string",
+          "examples": ["USER_FINISH", "SUPPORT_FORCE_FINISH"],
+          "description": "Расширяемый перечень."
+        }
+      },
+      "if": {
+        "properties": {
+          "finishCheck": {
+            "properties": { "decision": { "enum": ["FORBIDDEN", "NOT_CHECKED"] } }
+          }
+        }
+      },
+      "then": {
+        "properties": { "endReason": { "const": "SUPPORT_FORCE_FINISH" } }
+      }
+    },
+    "tariffSnapshot": {
+      "type": "object",
+      "required": ["quoteId", "tariffId", "tariffVersion", "algorithmVersion", "snapshotHash", "snapshot"],
+      "properties": {
+        "quoteId": { "$ref": "#/$defs/uuidV7" },
+        "tariffId": { "$ref": "#/$defs/uuidV7" },
+        "tariffVersion": { "type": "integer", "minimum": 1 },
+        "algorithmVersion": { "type": "string" },
+        "snapshotHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 от JCS(snapshot)."
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+\\.\\.[A-Za-z0-9_-]+$",
+          "description": "Отсоединённая JWS-подпись Pricing. В старых сообщениях может отсутствовать."
+        },
+        "snapshot": { "$ref": "#/$defs/snapshot" }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "snapshotSchema", "quoteId", "tripId", "userId", "scooterId", "cityId", "scooterModel",
+        "tariffId", "tariffVersion", "algorithmVersion", "currency", "timeZone", "rules", "issuedAt", "expiresAt"
+      ],
+      "properties": {
+        "snapshotSchema": { "type": "integer", "minimum": 1 },
+        "quoteId": { "$ref": "#/$defs/uuidV7" },
+        "tripId": { "$ref": "#/$defs/uuidV7" },
+        "userId": { "$ref": "#/$defs/uuidV7" },
+        "scooterId": { "$ref": "#/$defs/uuidV7" },
+        "cityId": { "$ref": "#/$defs/uuidV7" },
+        "scooterModel": { "type": "string" },
+        "tariffId": { "$ref": "#/$defs/uuidV7" },
+        "tariffVersion": { "type": "integer", "minimum": 1 },
+        "algorithmVersion": { "type": "string" },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "timeZone": { "type": "string", "examples": ["Europe/Moscow"] },
+        "rules": {
+          "type": "object",
+          "required": ["unlockFeeMinor", "perMinuteMinor", "roundingRule", "minimumChargeMinor", "maxTripChargeMinor"],
+          "properties": {
+            "unlockFeeMinor": { "type": "integer", "minimum": 0 },
+            "perMinuteMinor": { "type": "integer", "minimum": 0 },
+            "roundingRule": { "type": "string" },
+            "minimumChargeMinor": { "type": "integer", "minimum": 0 },
+            "maxTripChargeMinor": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "issuedAt": { "$ref": "#/$defs/utcTimestamp" },
+        "expiresAt": { "$ref": "#/$defs/utcTimestamp" }
+      }
+    },
+    "finishCheck": {
+      "type": "object",
+      "required": ["checkId", "decision", "policyVersion", "violationEvidenceId"],
+      "properties": {
+        "checkId": { "$ref": "#/$defs/nullableUuid" },
+        "decision": {
+          "type": "string",
+          "examples": ["ALLOWED", "ALLOWED_WITH_VIOLATION", "FORBIDDEN", "NOT_CHECKED"],
+          "description": "Расширяемый перечень. При неизвестном значении Billing рассчитывает поездку без автоштрафа."
+        },
+        "reasonCode": {
+          "type": ["string", "null"],
+          "description": "Код Geofence. В старых сообщениях может отсутствовать."
+        },
+        "policyVersion": { "type": ["integer", "null"], "minimum": 1, "maximum": 2147483647 },
+        "violationEvidenceId": { "$ref": "#/$defs/nullableUuid" }
+      },
+      "if": {
+        "properties": { "decision": { "const": "NOT_CHECKED" } }
+      },
+      "then": {
+        "properties": {
+          "checkId": { "type": "null" },
+          "reasonCode": { "type": "null" },
+          "policyVersion": { "type": "null" },
+          "violationEvidenceId": { "type": "null" }
+        }
+      }
+    },
+    "parkingPhoto": {
+      "type": "object",
+      "required": ["photoId", "status", "flags"],
+      "properties": {
+        "photoId": { "$ref": "#/$defs/nullableUuid" },
+        "status": {
+          "type": "string",
+          "examples": ["PENDING", "VALIDATED", "REJECTED", "MISSING"],
+          "description": "Расширяемый перечень."
+        },
+        "flags": { "type": "array", "items": { "type": "string" } },
+        "reason": {
+          "type": ["string", "null"],
+          "description": "Причина отклонения. В старых сообщениях может отсутствовать."
+        }
+      }
+    }
+  }
+}

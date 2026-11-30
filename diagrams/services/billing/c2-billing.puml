@@ -1,7 +1,7 @@
 @startuml c2-billing
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Billing Service — контейнеры
+title Billing Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Привязывает карту, видит платежи и долг, обжалует штраф")
@@ -9,6 +9,8 @@ Person(operator, "Оператор", "FINANCE / SUPPORT: возвраты, ре�
 System_Ext(psp, "Платёжный провайдер (PSP)", "Страница/SDK ввода карты, токены, hold / capture / refund, webhook, реестры")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
+  Container(app, "Мобильное приложение", "iOS / Android", "Клиент API платформы")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT, квоты; /api/v1/payment-methods, payments, fines, debts; /webhooks/v1/psp/**")
   Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Шаг saga старта: авторизация и отмена hold")
   Container(pricing_api, "Pricing API", "Kotlin, Spring Boot", "Детерминированный расчёт цены по snapshot; JWKS ключей подписи котировок")
@@ -31,9 +33,11 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Удержание фото-доказательств штрафов")
 }
 
-Rel(rider, gateway, "Карты, платежи, штрафы, долг", "HTTPS/JSON")
+Rel(rider, app, "Использует мобильное приложение")
+Rel(app, gateway, "Карты, платежи, штрафы, долг", "HTTPS/JSON")
 Rel(rider, psp, "Вводит карту на странице / в SDK PSP", "HTTPS")
-Rel(operator, gateway, "Admin API", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Admin API", "HTTPS/JSON")
 Rel(psp, gateway, "Webhook о статусах", "HTTPS, подпись HMAC")
 Rel(gateway, billing_api, "/api/v1/..., /admin/v1/..., /webhooks/v1/psp/{provider}", "HTTPS/JSON")
 Rel(trip_worker, billing_api, "Авторизация, отмена hold, статус", "HTTPS/JSON, mTLS")

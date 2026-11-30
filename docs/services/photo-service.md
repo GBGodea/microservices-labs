@@ -60,11 +60,11 @@ PENDING_UPLOAD ──complete / CHECK_UPLOAD──▶ UPLOADED ──claim──
 
 `REJECTED` — конечный статус проверки: повторная проверка того же объекта даст тот же результат. Пользователь делает новый снимок. `DELETED` — tombstone: строка без ссылок на объекты хранится 30 дней, чтобы потребители получали «удалено», а не 404.
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Photo Service](../../diagrams/rendered/services/photo/c2-photo.svg)
+Фрагмент общей C2 показывает контейнеры Photo Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/photo/c2-photo.puml)
 
-Исходник: [c2-photo.puml](../../diagrams/services/photo/c2-photo.puml).
+![Контейнеры и связи Photo Service](../../diagrams/rendered/services/photo/c2-photo.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |

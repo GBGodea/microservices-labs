@@ -18,11 +18,11 @@
 5. **Свежесть и приватность.** В выдачу попадают только `AVAILABLE`-самокаты с положением не старше 15 с; координаты самоката не в статусе `AVAILABLE` (в поездке — это положение пользователя) не хранятся и не отдаются.
 6. **Конечная согласованность.** Ответ содержит время наблюдения и лаг индекса; расхождение с Fleet в секундах допустимо, потому что старт перепроверяется.
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Discovery Service](../../diagrams/rendered/services/discovery/c2-discovery.svg)
+Фрагмент общей C2 показывает контейнеры Discovery Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/discovery/c2-discovery.puml)
 
-Исходник: [c2-discovery.puml](../../diagrams/services/discovery/c2-discovery.puml).
+![Контейнеры и связи Discovery Service](../../diagrams/rendered/services/discovery/c2-discovery.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |

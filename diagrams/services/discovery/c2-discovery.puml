@@ -1,7 +1,7 @@
 @startuml c2-discovery
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Discovery Service — контейнеры
+title Discovery Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Ищет самокат на карте")
@@ -9,6 +9,7 @@ Person(operator, "Оператор", "Запускает пересборку и
 
 System_Boundary(platform, "Платформа аренды самокатов") {
   Container(app, "Мобильное приложение", "iOS / Android", "Карта, поиск, карточка самоката")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT, квоты; маршруты /api/v1/scooters/nearby, /card, /api/v1/map")
 
   Boundary(discovery_svc, "Discovery Service", $type="service") {
@@ -26,7 +27,8 @@ System_Boundary(platform, "Платформа аренды самокатов") 
 
 Rel(rider, app, "Ищет самокат")
 Rel(app, gateway, "Поиск, карточка, зоны", "HTTPS/JSON")
-Rel(operator, gateway, "Пересборка индекса", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Пересборка индекса", "HTTPS/JSON")
 Rel(gateway, discovery_api, "Поиск, карточка, зоны; пересборка", "HTTPS/JSON")
 Rel(discovery_api, discovery_index, "GEOSEARCH, HMGET с реплик; XADD запроса", "RESP3, TLS")
 Rel(discovery_projector, discovery_index, "Lua-функции с проверкой версии; смена поколения", "RESP3, TLS")

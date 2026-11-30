@@ -1,13 +1,13 @@
 @startuml c4-data
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: владение данными (синхронные связи — c4-containers, события — c4-events)
+title Хранилища и Outbox CDC · детальный вид C2
 LAYOUT_LEFT_RIGHT()
 
 AddRelTag("ro", $lineStyle = DashedLine(), $legendText = "только чтение")
 AddRelTag("cdc", $lineStyle = BoldLine(), $legendText = "Outbox CDC читает WAL (logical replication, слот на БД)")
 
-System_Boundary(platform, "Платформа аренды — отдельная БД и учётная запись на сервис") {
+System_Boundary(platform, "Платформа аренды самокатов") {
   Boundary(user_svc, "User Service", $type="service") {
     Container(user_api, "User API", "Kotlin, Spring Boot", "OTP-вход, токены, профиль, право старта")
     Container(user_worker, "User Worker", "Kotlin, Spring Kafka", "Статус доступа, удаление ПДн")

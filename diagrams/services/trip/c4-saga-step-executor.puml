@@ -1,0 +1,83 @@
+@startuml c4-saga-step-executor
+!pragma layout smetana
+title C4 — уровень 4: код компонента Saga Step Executor
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "Saga Step Executor · Trip Saga Worker · проект Kotlin" {
+  class SagaStepExecutor {
+    +execute(claim: ClaimedStep): Unit
+    -recordOutcome(claim: ClaimedStep, outcome: StepOutcome): Unit
+  }
+
+  class ClaimedStep <<data class>> {
+    stepId: UUID
+    tripId: UUID
+    stepType: StepType
+    workerId: String
+    expectedTripVersion: Long
+    attempt: Int
+    maxAttempts: Int
+    deadlineAt: Instant
+    idempotencyKey: String
+  }
+
+  class StepDispatcher {
+    +dispatch(claim: ClaimedStep): StepOutcome
+  }
+
+  class RetryPolicy {
+    +nextAttemptAt(claim: ClaimedStep, now: Instant): Instant?
+  }
+
+  interface StepOutcome <<sealed interface>>
+
+  class Completed <<data class>> {
+    nextStep: StepType?
+    nextTripStatus: TripStatus?
+  }
+
+  class Waiting <<data class>> {
+    correlationKey: String
+    wakeAt: Instant
+  }
+
+  class Failed <<data class>> {
+    code: String
+    retryable: Boolean
+  }
+
+  class StepCommitter {
+    +commit(claim: ClaimedStep, outcome: StepOutcome): Unit
+  }
+
+  SagaStepExecutor ..> ClaimedStep : получает захваченный шаг
+  SagaStepExecutor --> StepDispatcher : выполняет одну попытку
+  StepDispatcher ..> StepOutcome : возвращает результат шага
+  StepOutcome <|.. Completed
+  StepOutcome <|.. Waiting
+  StepOutcome <|.. Failed
+  SagaStepExecutor --> StepCommitter : передаёт результат на фиксацию
+  StepCommitter ..> StepOutcome : выбирает запись по исходу
+  StepCommitter --> RetryPolicy : считает backoff с jitter и дедлайн
+
+  note bottom of StepDispatcher
+    Выбирает обработчик старта, завершения
+    или компенсации по stepType.
+    Внешний вызов идёт вне транзакции БД.
+  end note
+
+  note bottom of StepCommitter
+    В одной транзакции проверяет владельца захвата
+    и версию поездки, фиксирует результат и следующий шаг.
+    При ENDED записывает TripEnded в outbox.
+    После исчерпания попыток или дедлайна: DEAD и trip_review.
+  end note
+}
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+endlegend
+@enduml

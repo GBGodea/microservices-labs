@@ -1,13 +1,17 @@
 @startuml c2-trip
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Trip Service — контейнеры
+title Trip Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Стартует и завершает поездку, фотографирует парковку")
 Person(operator, "Оператор", "Разбор спорных поездок, принудительное завершение")
 
+System_Ext(idp, "Корпоративный OIDC IdP", "Ключи для проверки JWT операторов")
+
 System_Boundary(platform, "Платформа аренды самокатов") {
+  Container(app, "Мобильное приложение", "iOS / Android", "Клиент API платформы")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "Проверка JWT, квоты, маршрут /api/v1/trips/~*~*")
 
   Boundary(trip_svc, "Trip Service", $type="service") {
@@ -30,13 +34,16 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   ContainerDb(archive, "Archive Store", "S3-совместимое (платформа)", "Parquet-архив партиций > 13 мес. (5 лет, SSE, versioning, Object Lock на срок хранения), WAL и бэкапы")
 }
 
-Rel(rider, gateway, "Старт, завершение, статус, история", "HTTPS/JSON")
-Rel(operator, gateway, "Разбор, force-finish, решения сверки", "HTTPS/JSON")
+Rel(rider, app, "Использует мобильное приложение")
+Rel(app, gateway, "Старт, завершение, статус, история", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Разбор, force-finish, решения сверки", "HTTPS/JSON")
 Rel(gateway, trip_api, "/api/v1/trips/~*~*, /admin/v1/trips/~*~*, /admin/v1/trip-reviews/~*~*", "HTTPS/JSON, JWT")
 Rel(billing_recon, trip_api, "GET /internal/v1/trips/{tripId}", "HTTPS/JSON, mTLS")
 
 Rel(trip_api, trip_db, "Команда = одна транзакция; точечные чтения; история с реплики", "SQL, PgBouncer")
-Rel(trip_api, user_api, "JWKS (кеш 5 мин)", "HTTPS")
+Rel(trip_api, user_api, "JWKS пользователей (кеш 5 мин)", "HTTPS")
+Rel(trip_api, idp, "JWKS операторов (кеш 5 мин)", "HTTPS")
 
 Rel(trip_worker, trip_db, "Шаги saga (FOR UPDATE SKIP LOCKED), переходы, проекции, outbox", "SQL, PgBouncer")
 Rel(trip_worker, user_api, "rental-eligibility", "HTTPS/JSON, mTLS")

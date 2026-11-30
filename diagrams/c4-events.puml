@@ -1,7 +1,7 @@
 @startuml c4-events
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: событийные потоки (Kafka)
+title Производители, топики и потребители Kafka · детальный вид C2
 LAYOUT_LEFT_RIGHT()
 
 AddRelTag("outbox", $legendText = "публикация через outbox: запись outbox_event в транзакции своей БД → WAL → Outbox CDC")

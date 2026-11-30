@@ -19,11 +19,11 @@
 | Σ дебет = Σ кредит в каждой проводке; прошлые проводки не меняются | запись только через функцию `ledger_post`, права только INSERT/SELECT, исправления — сторнирующей проводкой |
 | Тайм-аут PSP ≠ отказ | исход `UNKNOWN` / `PENDING_RECONCILIATION`, затем сверка запросом статуса у PSP |
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Billing Service](../../diagrams/rendered/services/billing/c2-billing.svg)
+Фрагмент общей C2 показывает контейнеры Billing Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/billing/c2-billing.puml)
 
-Исходник: [c2-billing.puml](../../diagrams/services/billing/c2-billing.puml).
+![Контейнеры и связи Billing Service](../../diagrams/rendered/services/billing/c2-billing.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |

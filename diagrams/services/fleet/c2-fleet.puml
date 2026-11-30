@@ -1,7 +1,7 @@
 @startuml c2-fleet
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Fleet Service — контейнеры
+title Fleet Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Сообщает о повреждении самоката")
@@ -9,6 +9,8 @@ Person(operator, "Оператор", "Парк, обслуживание, раз
 System_Ext(scooter, "Бортовая система самоката", "Замок, GPS; хранит последний fencing token, проверяет expiresAt")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
+  Container(app, "Мобильное приложение", "iOS / Android", "Клиент API платформы")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT, маршрутизация /api/v1 и /admin/v1")
   Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Шаги saga старта и завершения")
   Container(discovery_projector, "Discovery Projector", "Kotlin, Spring Kafka", "Геоиндекс; перестроение из snapshot")
@@ -29,8 +31,10 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   Container(cdc, "Outbox CDC", "Kafka Connect + Debezium", "Читает WAL outbox_event, публикует в Kafka")
 }
 
-Rel(rider, gateway, "POST damage-reports", "HTTPS/JSON")
-Rel(operator, gateway, "Админ-API парка", "HTTPS/JSON")
+Rel(rider, app, "Использует мобильное приложение")
+Rel(app, gateway, "POST damage-reports", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Админ-API парка", "HTTPS/JSON")
 Rel(gateway, fleet_api, "Отчёты о повреждениях; админ-API парка и отчётов", "HTTPS/JSON, JWT")
 Rel(trip_worker, fleet_api, "Состояние, lease, команды, release", "HTTPS/JSON, mTLS")
 Rel(discovery_projector, fleet_api, "GET scooters/snapshot", "HTTPS/JSON, mTLS")

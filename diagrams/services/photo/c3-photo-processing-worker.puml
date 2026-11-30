@@ -5,7 +5,6 @@ title C4 — C3: Photo Processing Worker (Photo Service)
 LAYOUT_TOP_DOWN()
 
 ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "user.access.v1, billing.fine.v1 (вход); photo.status.v1 (выход через CDC)")
-Container(outbox_cdc, "Outbox CDC", "Kafka Connect + Debezium", "outbox_event из WAL → photo.status.v1")
 Container(monitoring, "Мониторинг", "Prometheus + Alertmanager", "Метрики, алерты")
 
 Container_Boundary(worker, "Photo Processing Worker") {
@@ -55,8 +54,6 @@ Rel(reconciler, repo, "PENDING_UPLOAD, сверка ключей")
 
 Rel(s3_client, photo_s3, "GetObject, PutObject, DeleteObject, PutObjectLegalHold", "S3 API, HTTPS")
 Rel(repo, photo_db, "Транзакции", "SQL, PgBouncer")
-Rel(outbox_cdc, photo_db, "Читает outbox_event из WAL", "logical replication")
-Rel(outbox_cdc, kafka, "PhotoValidated, PhotoRejected", "Kafka: photo.status.v1")
 
 Rel(dispatcher, metrics, "Очередь, попытки")
 Rel(pipeline, metrics, "Длительность, отказы, флаги")

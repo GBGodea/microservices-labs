@@ -21,7 +21,7 @@
 
 Копии этих фактов Trip хранит только для отображения и аудита.
 
-**Ключевое решение.** Trip API синхронно обращается только к Trip DB. Команда старта или завершения — это одна локальная транзакция: намерение, первый шаг saga и запись идемпотентности. Ответ — `202`. Все вызовы других сервисов выполняет Trip Saga Worker. Состояние saga хранится строками `saga_step` в той же БД, поэтому рестарт любого пода не теряет шаг. Поэтому приём завершения поездки не зависит от доступности Fleet, Geofence, Billing и Photo.
+**Ключевое решение.** Бизнес-операции Trip API обращаются только к Trip DB. Для проверки JWT API кеширует ключи из JWKS User API и корпоративного IdP. Команда старта или завершения — это одна локальная транзакция: намерение, первый шаг saga и запись идемпотентности. Ответ — `202`. Вызовы для исполнения поездки выполняет Trip Saga Worker. Состояние saga хранится строками `saga_step` в той же БД, поэтому рестарт любого пода не теряет шаг. Поэтому приём завершения поездки не зависит от доступности Fleet, Geofence, Billing и Photo.
 
 **Ссылки:**
 
@@ -39,15 +39,15 @@
 
 ---
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 — Trip Service](../../diagrams/rendered/services/trip/c2-trip.svg)
+Фрагмент общей C2 показывает контейнеры Trip Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/trip/c2-trip.puml)
 
-Исходник: [c2-trip.puml](../../diagrams/services/trip/c2-trip.puml).
+![Контейнеры и связи Trip Service](../../diagrams/rendered/services/trip/c2-trip.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 |---|---|---|---|---|
-| **Trip API** | Kotlin, Spring Boot (Spring MVC на virtual threads), Spring JDBC | Приём команд старта и завершения (`202`). Чтение поездок, операций и истории. Операторские эндпоинты и очередь разбора. Внутреннее чтение статуса поездки для сверки hold в Billing (`GET /internal/v1/trips/{tripId}`, §3.2.7). Синхронно обращается только к Trip DB. | Stateless-под. HPA: CPU > 60 % или p99 > 150 мс. Пик по [lab-01 §6](../lab-01.md#6-нагрузка-масштабирование-и-доступность): ~500 RPS команд и ~1 000 RPS чтений (условно). Это ≈ 4–6 подов по 2 vCPU. | 3 (по одному на AZ) |
+| **Trip API** | Kotlin, Spring Boot (Spring MVC на virtual threads), Spring JDBC | Приём команд старта и завершения (`202`). Чтение поездок, операций и истории. Операторские эндпоинты и очередь разбора. Внутреннее чтение статуса поездки для сверки hold в Billing (`GET /internal/v1/trips/{tripId}`, §3.2.7). Для операций с поездками обращается только к Trip DB. | Stateless-под. HPA: CPU > 60 % или p99 > 150 мс. Пик по [lab-01 §6](../lab-01.md#6-нагрузка-масштабирование-и-доступность): ~500 RPS команд и ~1 000 RPS чтений (условно). Это ≈ 4–6 подов по 2 vCPU. | 3 (по одному на AZ) |
 | **Trip Saga Worker** | Kotlin, Spring Boot, Spring Kafka, Resilience4j | Исполнение `saga_step`, вызовы сервисов, компенсации и сверка. Потребление пяти топиков. Запись `TripEnded` в outbox. Создание и архивация партиций. | KEDA по максимуму из двух метрик: `ready_steps / 200` на под и `consumer lag / 5000`. Потолок Kafka-потребителей — число партиций (48 у `fleet.device-command.v1`). Исполнители шагов масштабируются дальше: `SKIP LOCKED`. | 3 |
 | **Trip DB** | PostgreSQL 17, Patroni, PgBouncer (transaction pooling) | Поездки, операции, шаги saga, история переходов, проекции, `outbox_event`/`inbox_message`/`idempotency_record`. | Сначала вертикально. Чтения истории — с read replica. Затем шардирование по бакетам `userId` (§4.7). | primary + синхронная реплика (другая AZ) + асинхронная read replica |
 
@@ -64,7 +64,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 
 ---
 
-## 2. Компоненты (C3)
+## 2. Компоненты и код
 
 ### 2.1 Trip API
 
@@ -74,7 +74,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 
 | Компонент | Ответственность | Ключевые зависимости |
 |---|---|---|
-| Security Filter | Проверяет JWT по JWKS User API (кеш 5 мин, принудительное обновление при неизвестном `kid` не чаще раза в 30 с). `sub` = `userId`. Проверяет роли операторов. Владелец поездки = `sub`, иначе `404`. Для `/internal/v1/**` JWT не используется: проверяется mTLS-идентичность (SPIFFE SAN) и allowlist эндпоинта, вне списка — `403 CALLER_NOT_ALLOWED` ([api-conventions §2.3](../api-conventions.md#23-сервис-сервис-internal)). | User API (`/.well-known/jwks.json`), mesh / cert-manager |
+| Security Filter | Проверяет JWT по JWKS User API и корпоративного IdP (кеш 5 мин, принудительное обновление при неизвестном `kid` не чаще раза в 30 с). У JWT пользователя `sub` = `userId`. У JWT оператора API проверяет роли и доступ к городу. Владелец поездки = `sub`, иначе `404`. Для `/internal/v1/**` JWT не используется: проверяется mTLS-идентичность (SPIFFE SAN) и allowlist эндпоинта, вне списка — `403 CALLER_NOT_ALLOWED` ([api-conventions §2.3](../api-conventions.md#23-сервис-сервис-internal)). | User API (`/.well-known/jwks.json`), корпоративный IdP, mesh / cert-manager |
 | Trip Command Controller | Обрабатывает `POST /api/v1/trips` и `POST /api/v1/trips/{tripId}/finish`: валидация, problem+json. | Idempotency Guard, обработчики |
 | Trip Query Controller | Обрабатывает чтение поездки, списка и операции. `ETag` / `If-None-Match` → `304`. | Trip Read Repository |
 | Admin Controller | Обрабатывает `/admin/v1/trips/**` и `/admin/v1/trip-reviews/**`. | Admin Command Handler, Read Repository |
@@ -118,7 +118,23 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 
 ---
 
+### 2.3. Уровень C4. Код Saga Step Executor
+
+Диаграмма раскрывает компонент внутри Trip Saga Worker. Имена классов описывают проект Kotlin. Диспетчер исполняет одну попытку вне транзакции, а фиксация проверяет захват и версию поездки, планирует продолжение или повтор и записывает `TripEnded` при переходе в `ENDED`. [Исходник PlantUML](../../diagrams/services/trip/c4-saga-step-executor.puml) · [Модель исполнения](#371-модель-исполнения)
+
+![C4. Классы Saga Step Executor](../../diagrams/rendered/services/trip/c4-saga-step-executor.svg)
+
 ## 3. API
+
+OpenAPI описывает все 13 HTTP-операций Trip API, в том числе типы параметров, заголовки, тела запросов и ответов, ошибки и ссылки для опроса. [OpenAPI 3.1](../openapi/trip.yaml)
+
+| Интерфейс | Кто взаимодействует с Trip | Описание |
+| --- | --- | --- |
+| HTTP public и admin | Мобильное приложение и операторская консоль через Gateway | [Операции](#31-сводная-таблица-эндпоинтов) |
+| HTTP internal | Billing Reconciliation Worker читает статус поездки по mTLS | [Статус для сверки hold](#327-get-internalv1tripstripid--статус-поездки-для-сверки-hold-добавлен) |
+| Kafka на выходе | Billing Settlement Worker рассчитывает завершённую поездку по `TripEnded` | [Публикация и пример](#33-публикуемые-события) · [JSON Schema](../events/trip-ended.schema.json) |
+| Kafka на входе | Fleet, Billing, User и Photo сообщают о своих изменениях через Kafka | [Подписки и обработка](#34-потребляемые-события) |
+| HTTP от Trip Saga Worker | User, Fleet, Geofence, Pricing, Billing и Photo | [Методы, тайм-ауты и повторы](#36-исходящие-вызовы-trip-saga-worker) |
 
 Общие правила — в [api-conventions.md](../api-conventions.md):
 
@@ -137,7 +153,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 | `POST /api/v1/trips` | public | приложение | JWT пользователя | `Idempotency-Key`, scope `trip-start:{userId}` |
 | `GET /api/v1/trips/{tripId}` | public | приложение | JWT, владелец поездки | безопасный GET, `ETag` |
 | `GET /api/v1/trips` | public | приложение | JWT, только свои | безопасный GET |
-| `POST /api/v1/trips/{tripId}/finish` | public | приложение | JWT, владелец поездки | `Idempotency-Key`, scope `trip-finish:{tripId}` |
+| `POST /api/v1/trips/{tripId}/finish` | public | приложение | JWT, владелец поездки | `Idempotency-Key`, scope `trip-finish:{userId}:{tripId}` |
 | `GET /api/v1/trips/{tripId}/operations/{operationId}` | public | приложение (опрос) | JWT, владелец поездки | безопасный GET, `ETag` |
 | `GET /admin/v1/trips` | admin | back-office | `OPERATOR`, `SUPPORT`, `FINANCE`, `ADMIN` | GET |
 | `GET /admin/v1/trips/{tripId}` *(добавлен)* | admin | back-office | `OPERATOR`, `SUPPORT`, `FINANCE`, `ADMIN` | GET |
@@ -152,7 +168,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 
 ### 3.2 Эндпоинты — детально
 
-**Общие ошибки всех эндпоинтов** (формат — [api-conventions.md](../api-conventions.md)):
+Типовые ошибки ниже применяются в зависимости от класса запроса. Коды и заголовки каждой операции заданы в OpenAPI. [Формат ошибок](../api-conventions.md#6-ошибки-rfc-9457)
 
 | HTTP | `code` | Условие |
 |---|---|---|
@@ -164,13 +180,13 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 | 404 | `TRIP_NOT_FOUND` | Поездки нет или она чужая. Существование чужой поездки не раскрывается. |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Тот же `Idempotency-Key` пришёл с другим телом. |
 | 429 | `RATE_LIMITED` | Сработала квота Gateway; ответ содержит `Retry-After`. |
-| 503 | `DEPENDENCY_UNAVAILABLE` | Trip DB недоступна или идёт failover; `Retry-After: 1`. Других синхронных зависимостей у Trip API нет. |
+| 503 | `DEPENDENCY_UNAVAILABLE` | Trip DB недоступна или идёт failover; `Retry-After: 1`. Проверка JWT использует кеш JWKS. |
 
 Пример problem+json:
 
 ```json
 {
-  "type": "https://docs.scooter.example/problems/active-trip-exists",
+  "type": "https://api.scooter-rent.example/problems/active-trip-exists",
   "title": "У пользователя уже есть незавершённая поездка",
   "status": 409,
   "detail": "Завершите текущую поездку, прежде чем начинать новую",
@@ -215,7 +231,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 }
 ```
 
-**Успешный ответ:** `202 Accepted`, заголовок `Location: /api/v1/trips/{tripId}/operations/{operationId}`.
+**Успешный ответ:** `202 Accepted`, заголовки `Location: /api/v1/trips/{tripId}/operations/{operationId}` и `Retry-After: 1`. Для интервала в миллисекундах клиент использует `pollAfterMs` в ответе операции.
 
 ```json
 { "tripId": "01a1ab34-70d0-7a4d-b218-2530bb1d6d5c", "operationId": "01a1ab34-70d1-72de-b523-7b2ed91e3f72", "status": "PREPARING" }
@@ -407,7 +423,7 @@ LIMIT $limit + 1;
 { "parkingPhotoId": "01a1ab4a-abc0-7476-9d06-f85d8690024a", "photoSkipReason": null, "clientLocation": null }
 ```
 
-**Успешный ответ:** `202 Accepted`, заголовок `Location: /api/v1/trips/{tripId}/operations/{operationId}`.
+**Успешный ответ:** `202 Accepted`, заголовки `Location: /api/v1/trips/{tripId}/operations/{operationId}` и `Retry-After: 1`. Для интервала в миллисекундах клиент использует `pollAfterMs` в ответе операции.
 
 ```json
 { "operationId": "01a1ab4b-00ea-71cb-8671-174494d6493c", "status": "ACCEPTED" }
@@ -417,7 +433,7 @@ LIMIT $limit + 1;
 
 ```sql
 BEGIN;
-INSERT INTO idempotency_record (...) VALUES ('trip-finish:' || $trip_id, $key, $hash, 'COMPLETED', 202, $resp, $op_id, now() + interval '24 hours');
+INSERT INTO idempotency_record (...) VALUES ('trip-finish:' || $user_id || ':' || $trip_id, $key, $hash, 'COMPLETED', 202, $resp, $op_id, now() + interval '24 hours');
 UPDATE trip
    SET status = 'ENDING',
        finish_requested_at = CASE
@@ -524,7 +540,8 @@ COMMIT;
 - маршрутизируются Gateway по `/admin/v1/trips/**` и `/admin/v1/trip-reviews/**`;
 - требуют JWT оператора;
 - пишут действие в `trip_transition` с полями `actor_type = OPERATOR`, `actor_id`, `cause = ADMIN_DECISION`;
-- в командах требуют `Idempotency-Key` и `If-Match` с версией поездки или разбора; несовпадение → `412 PRECONDITION_FAILED`.
+- в командах требуют `Idempotency-Key`; изменение поездки или решения разбора требует `If-Match`. Тег поездки берётся из `ETag` (например `"v11"`), тег разбора — число из `version` в кавычках (например `"7"`). Пропуск заголовка → `428 PRECONDITION_REQUIRED`, несовпадение → `412 PRECONDITION_FAILED` с текущим тегом;
+- при `202` возвращают `Location: /admin/v1/trips/{tripId}` и `Retry-After: 1`. Консоль находит `operationId` в массиве `operations` карточки.
 
 **`GET /admin/v1/trips`** — поиск поездок.
 
@@ -537,7 +554,7 @@ COMMIT;
 **`GET /admin/v1/trips/{tripId}`** *(добавлен)* — полная карточка для разбора.
 
 - **Роли:** как у поиска.
-- **Ответ** — всё из §3.2.2, плюс:
+- **Ответ `200`** включает `ETag` и всё из §3.2.2 плюс `userId` и следующие поля:
   - `transitions[]` из `trip_transition`;
   - `operations[]` с `sagaSteps[]` (тип, статус, попытки, `lastError`);
   - `leaseId`, `fencingToken`;
@@ -545,7 +562,7 @@ COMMIT;
   - `parkingPhoto` с `flags` и `rejectReason`;
   - `reviews[]`;
   - `clientStartLocation`, `clientFinishLocation`.
-- **Ошибки:** `404`.
+- **Условное чтение.** `If-None-Match` с актуальным тегом возвращает `304` без тела. Несуществующая поездка даёт `404 TRIP_NOT_FOUND`.
 
 **`POST /admin/v1/trips/{tripId}/force-finish`** — принудительное завершение.
 
@@ -556,7 +573,7 @@ COMMIT;
   1. Создаётся FINISH-операция с `initiator = OPERATOR`. Незавершённые шаги пользовательской FINISH-операции переводятся в `CANCELLED`.
   2. Геопроверка выполняется по возможности: её результат записывается, но `FORBIDDEN` не блокирует завершение. Если геопроверки не было (нет свежего измерения, Geofence недоступна или оператор завершил поездку до её результата), в `TripEnded` уходит `finishCheck.decision = NOT_CHECKED`, а `checkId`, `reasonCode`, `policyVersion` и `violationEvidenceId` равны `null` (§3.3). Автоматического штрафа по `NOT_CHECKED` Billing не назначает; ручной — через разбор (§3.8).
   3. Если `tryLock = true`, отправляется `LOCK` с ожиданием 20 с.
-  4. Поездка переходит в `ENDED` с `endReason = SUPPORT_FORCE_FINISH`. `endedAt` берётся из тела, иначе `finishRequestedAt`, иначе `now()`; ограничение: `startedAt ≤ endedAt ≤ now()`.
+  4. Поездка переходит в `ENDED` с `endReason = SUPPORT_FORCE_FINISH`. `endedAt` берётся из тела, иначе `finishRequestedAt`, иначе `now()`; ограничение: `startedAt ≤ endedAt ≤ now()`. Если запроса клиента ещё не было, `finishRequestedAt` фиксируется при приёме команды оператора.
   5. `TripEnded` пишется в outbox, затем выполняется `RELEASE_LEASE`.
   6. Создаётся `trip_review` `FORCE_FINISHED` со статусом `AUTO_CLOSED` — аудиторская запись.
 - **Ответ:** `202 {operationId, status: ACCEPTED}`.
@@ -595,6 +612,7 @@ COMMIT;
 
 - **Роли:** `OPERATOR`, `SUPPORT`, `ADMIN`.
 - **Тело:** `{resolution: NO_VIOLATION | VIOLATION_CONFIRMED | PHOTO_FRAUD_SUSPECTED | DEVICE_FAULT | DUPLICATE, comment: string 10..1000}`. `If-Match` — версия разбора.
+- **Ответ:** `200 {reviewId, status: RESOLVED, resolution, version}` и `ETag` новой версии разбора.
 - **Действие:** разбор переходит в `RESOLVED` (§3.8). При `VIOLATION_CONFIRMED` Trip в Billing не ходит: оператор выписывает штраф в Billing через `POST /admin/v1/fines` (роль `FINANCE`, `source = MANUAL`, ссылки на `tripId` и `violationEvidenceId` или `reviewId`; `finePolicyCode` необязателен — политику Billing выбирает сам по `(cityId, reasonCode)` на момент `endedAt`) — [billing-service.md §3.2.17](billing-service.md#3217-post-adminv1fines--ручной-штраф-после-разбора-добавлен). Пришедший `FineIssued` (`source = MANUAL`, `reviewId`, если штраф выписан по разбору) привязывается к разбору по `reviewId` (§3.4).
 - **Ошибки:**
   - `404 REVIEW_NOT_FOUND`;
@@ -605,9 +623,10 @@ COMMIT;
 **`POST /admin/v1/trips/{tripId}/saga-steps/{stepId}/retry`** *(добавлен)* — повтор шага в статусе `DEAD`.
 
 - **Роли:** `ADMIN`.
-- **Тело:** `{comment}`.
+- **Тело:** `{comment: string 1..500}`.
+- **Ответ:** `200 {stepId, status: PENDING, attempt: 0}`.
 - **Действие:** `status = 'PENDING'`, `attempt = 0`, `next_run_at = now()`, новый `deadline_at`.
-- **Ошибки:** `404`, `409 STEP_NOT_RETRYABLE` *(добавлен)* — шаг не в `DEAD`.
+- **Ошибки:** `404 TRIP_NOT_FOUND` или `STEP_NOT_FOUND`, `409 STEP_NOT_RETRYABLE` *(добавлен)* — шаг не в `DEAD`.
 
 #### 3.2.7 `GET /internal/v1/trips/{tripId}` — статус поездки для сверки hold *(добавлен)*
 
@@ -661,6 +680,8 @@ COMMIT;
 **Цели:** p99 ≤ 30 мс; тайм-аут вызывающего 300 мс, до 2 повторов (безопасный GET); после исчерпания повторов — то же, что `503`: отсрочка на 5 мин. Нагрузка — единицы RPS: сверка идёт пачками только по подозрительным hold.
 
 ### 3.3 Публикуемые события
+
+Схема конверта и payload `TripEnded` совместима со старыми сообщениями без `tariffSnapshot.signature`, `finishCheck.reasonCode` и `parkingPhoto.reason`. [JSON Schema 2020-12](../events/trip-ended.schema.json)
 
 | Топик | Событие | Ключ | Партиций / ретенция | Когда публикуется |
 |---|---|---|---|---|
@@ -760,10 +781,10 @@ COMMIT;
 - Потребители обязаны терпеть неизвестные значения enum (`decision`, `reasonCode`, `endReason`, `parkingPhoto.status`): новое значение добавляется без смены `schemaVersion`.
 - `parkingPhoto.status` — статус фото **на момент** перехода в `ENDED`:
   - `PENDING` — проверка ещё не пришла;
-  - `MISSING` — указан `photoSkipReason`.
+  - `MISSING` — указан `photoSkipReason` или оператор завершил поездку без фото.
 - `parkingPhoto.reason` *(добавленное поле, BACKWARD-совместимо — [api-conventions.md §15.2](../api-conventions.md#152-schema-registry-и-эволюция-схем))*: `PhotoRejected.reason` или `OWNERSHIP_MISMATCH`; иначе `null`.
 - Поздний статус фото `TripEnded` не перевыпускает (§3.8).
-- `causationId` — `eventId` события `DeviceCommandUpdated`, подтвердившего `LOCK`.
+- `causationId` — `eventId` события `DeviceCommandUpdated`, подтвердившего `LOCK`. Если поездку завершило решение оператора без подтверждения устройства, используется `X-Request-Id` команды оператора.
 
 ### 3.4 Потребляемые события
 
@@ -1344,7 +1365,7 @@ CREATE INDEX ix_idempotency_expires ON idempotency_record (expires_at);
 | Таблица | Как используется |
 |---|---|
 | `outbox_event` | `topic = 'trip.lifecycle.v1'`, `message_key = tripId`. |
-| `idempotency_record` | Scopes `trip-start:{userId}`, `trip-finish:{tripId}` и `admin:{operatorId}:{endpoint}`. `status` всегда `COMPLETED`: команда Trip API — одна транзакция, промежуточного состояния нет. TTL 24 ч. |
+| `idempotency_record` | Scopes `trip-start:{userId}`, `trip-finish:{userId}:{tripId}` и `admin:{operatorId}:{endpoint}`. `status` всегда `COMPLETED`: команда Trip API — одна транзакция, промежуточного состояния нет. TTL 24 ч. |
 | `inbox_message` | `consumer_group = 'trip-saga-worker'`. |
 
 ### 4.3 Индексы и обслуживаемые запросы

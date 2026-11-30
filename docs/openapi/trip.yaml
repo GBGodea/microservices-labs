@@ -1,0 +1,3107 @@
+openapi: 3.1.1
+info:
+  title: Trip Service · платформа аренды самокатов
+  version: 1.0.0
+  description: Проектный HTTP-контракт Trip API. Правила состояний, компенсации и контракты событий описаны
+    в документе Trip Service.
+externalDocs:
+  description: Контракты и сценарии Trip Service
+  url: ../services/trip-service.md#3-api
+servers:
+  - url: https://api.scooter-rent.example
+    description: Пример адреса API Gateway для public и admin.
+tags:
+  - name: Приложение
+    description: Команды и чтение собственных поездок.
+  - name: Операторская консоль
+    description: Поиск, ручной разбор и восстановление шагов.
+  - name: Межсервисный API
+    description: Чтение состояния для сверки Billing.
+paths:
+  /api/v1/trips:
+    post:
+      tags:
+        - Приложение
+      operationId: startTrip
+      summary: Запросить старт поездки
+      description: Мобильный клиент передаёт scooterId. Trip сохраняет намерение и ставит первый шаг saga.
+        202 подтверждает приём команды. Результат разблокировки клиент получает при опросе операции. После
+        сетевой ошибки повторите тот же запрос с тем же ключом. Лимит 10 стартов в минуту на пользователя.
+      security:
+        - RiderBearer: []
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartTripRequest'
+            example:
+              scooterId: 018fd306-f680-7da0-bbe8-b9997f5c7c29
+              clientLocation:
+                lat: 59.93428
+                lon: 30.3351
+                accuracyM: 12.5
+                capturedAt: '2026-11-05T10:15:02.800Z'
+      responses:
+        '202':
+          description: Команда принята. Итог операции доступен по Location.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            Location:
+              $ref: '#/components/headers/Location'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StartTripAccepted'
+              example:
+                tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                operationId: 01a1ab34-70d1-72de-b523-7b2ed91e3f72
+                status: PREPARING
+          links:
+            PollTripOperation:
+              operationId: getTripOperation
+              parameters:
+                tripId: $response.body#/tripId
+                operationId: $response.body#/operationId
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '- `USER_NOT_ELIGIBLE` — Локальная проекция показывает статус BLOCKED или DELETED.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 403
+                      code:
+                        enum:
+                          - USER_NOT_ELIGIBLE
+              example:
+                type: https://api.scooter-rent.example/problems/user-not-eligible
+                title: Локальная проекция показывает статус BLOCKED или DELETED
+                status: 403
+                detail: Локальная проекция показывает статус BLOCKED или DELETED.
+                instance: /api/v1/trips
+                code: USER_NOT_ELIGIBLE
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '409':
+          description: '- `ACTIVE_TRIP_EXISTS` — У пользователя уже есть незавершённая поездка. В ответе activeTripId.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - ACTIVE_TRIP_EXISTS
+                    allOf:
+                      - if:
+                          properties:
+                            code:
+                              const: ACTIVE_TRIP_EXISTS
+                        then:
+                          required:
+                            - activeTripId
+              example:
+                type: https://api.scooter-rent.example/problems/active-trip-exists
+                title: У пользователя уже есть незавершённая поездка
+                status: 409
+                detail: У пользователя уже есть незавершённая поездка. В ответе activeTripId.
+                instance: /api/v1/trips
+                code: ACTIVE_TRIP_EXISTS
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+                activeTripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/IdempotencyKeyReused'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#321-post-apiv1trips--запрос-старта
+    get:
+      tags:
+        - Приложение
+      operationId: listTrips
+      summary: Читать историю своих поездок
+      description: Сортировка по createdAt DESC, затем tripId DESC. Следующую страницу запрашивают с nextCursor
+        и теми же фильтрами.
+      security:
+        - RiderBearer: []
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripStatuses'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PublicLimit'
+      responses:
+        '200':
+          description: Страница поездок.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripPage'
+              example:
+                items:
+                  - tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                    status: ENDED
+                    scooterId: 018fd306-f680-7da0-bbe8-b9997f5c7c29
+                    cityId: 01900000-0000-7000-8000-000000000001
+                    createdAt: '2026-11-05T10:15:03.120Z'
+                    startedAt: '2026-11-05T10:15:05.412Z'
+                    endedAt: '2026-11-05T10:39:43.870Z'
+                    durationSec: 1478
+                nextCursor: MjAyNi0xMS0wNVQxMDoxNTowMy4xMlp8MDFhMWFiMzQtNzBkMC03YTRkLWIyMTgtMjUzMGJiMWQ2ZDVj
+        '400':
+          $ref: '#/components/responses/ValidationFailedInvalidCursor'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#323-get-apiv1trips--история-поездок-пользователя
+  /api/v1/trips/{tripId}:
+    get:
+      tags:
+        - Приложение
+      operationId: getTrip
+      summary: Читать карточку своей поездки
+      description: Чтение идёт с primary сразу после 202. Тег версии имеет вид "v11".
+      security:
+        - RiderBearer: []
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Карточка поездки.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripDetails'
+              example:
+                tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                status: ENDED
+                scooterId: 018fd306-f680-7da0-bbe8-b9997f5c7c29
+                cityId: 01900000-0000-7000-8000-000000000001
+                createdAt: '2026-11-05T10:15:03.120Z'
+                startedAt: '2026-11-05T10:15:05.412Z'
+                finishRequestedAt: '2026-11-05T10:39:41.802Z'
+                endedAt: '2026-11-05T10:39:43.870Z'
+                durationSec: 1478
+                endReason: USER_FINISH
+                cancelReason: null
+                tariff:
+                  tariffId: 019c167f-cc00-722f-a2f2-211f9ee491c5
+                  tariffVersion: 12
+                  unlockFee:
+                    amountMinor: 5000
+                    currency: RUB
+                  perMinute:
+                    amountMinor: 790
+                    currency: RUB
+                authorization:
+                  authorizationId: 01a1ab34-7454-7b0b-bbb5-563bfc1e6f93
+                  status: AUTHORIZED
+                finishCheck:
+                  decision: ALLOWED
+                  reasonCode: OK
+                parkingPhoto:
+                  photoId: 01a1ab4a-abc0-7476-9d06-f85d8690024a
+                  status: VALIDATED
+                  flags: []
+                payment:
+                  paymentId: 01a1ab4b-1150-7069-ae4b-0d982e85bb55
+                  kind: TRIP_CHARGE
+                  status: CAPTURED
+                  amount:
+                    amountMinor: 24750
+                    currency: RUB
+                fines: []
+                activeOperation: null
+                version: 11
+        '304':
+          description: Ресурс не изменился. Тело отсутствует.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/TripNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#322-get-apiv1tripstripid--карточка-поездки
+  /api/v1/trips/{tripId}/finish:
+    post:
+      tags:
+        - Приложение
+      operationId: finishTrip
+      summary: Запросить завершение поездки
+      description: До вызова загрузите фото через Photo API и подтвердите загрузку либо передайте причину пропуска.
+        Два непустых поля выбора фото возвращают 400 VALIDATION_FAILED. Отсутствие обоих возвращает 422 PHOTO_REQUIRED.
+        Заблокированный пользователь вправе завершить начатую поездку. 202 подтверждает приём; геопроверка
+        и блокировка замка выполняются асинхронно.
+      security:
+        - RiderBearer: []
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinishTripRequest'
+            example:
+              parkingPhotoId: 01a1ab4a-abc0-7476-9d06-f85d8690024a
+              photoSkipReason: null
+              clientLocation: null
+      responses:
+        '202':
+          description: Команда принята. Итог операции доступен по Location.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            Location:
+              $ref: '#/components/headers/Location'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinishTripAccepted'
+              example:
+                operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                status: ACCEPTED
+          links:
+            PollTripOperation:
+              operationId: getTripOperation
+              parameters:
+                tripId: $request.path.tripId
+                operationId: $response.body#/operationId
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/TripNotFound'
+        '409':
+          description: |-
+            - `TRIP_NOT_ACTIVE` — Состояние поездки запрещает завершение.
+            - `FINISH_ALREADY_IN_PROGRESS` — Принята другая команда завершения. В ответе operationId.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - TRIP_NOT_ACTIVE
+                          - FINISH_ALREADY_IN_PROGRESS
+                    allOf:
+                      - if:
+                          properties:
+                            code:
+                              const: FINISH_ALREADY_IN_PROGRESS
+                        then:
+                          required:
+                            - operationId
+              example:
+                type: https://api.scooter-rent.example/problems/finish-already-in-progress
+                title: Принята другая команда завершения
+                status: 409
+                detail: Принята другая команда завершения. В ответе operationId.
+                instance: /api/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/finish
+                code: FINISH_ALREADY_IN_PROGRESS
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+                operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: |-
+            - `IDEMPOTENCY_KEY_REUSED` — Запрос с тем же ключом изменён. Для нового намерения нужен новый ключ.
+            - `PHOTO_REQUIRED` — Укажите фотографию парковки или причину пропуска.
+            - `PARKING_PHOTO_INVALID` — Trip уже знает, что фото отклонено, принадлежит другому владельцу или связано с другой поездкой.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 422
+                      code:
+                        enum:
+                          - IDEMPOTENCY_KEY_REUSED
+                          - PHOTO_REQUIRED
+                          - PARKING_PHOTO_INVALID
+              example:
+                type: https://api.scooter-rent.example/problems/parking-photo-invalid
+                title: Trip уже знает, что фото отклонено, принадлежит другому владельцу или связано с другой
+                  поездкой
+                status: 422
+                detail: Trip уже знает, что фото отклонено, принадлежит другому владельцу или связано с другой
+                  поездкой.
+                instance: /api/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/finish
+                code: PARKING_PHOTO_INVALID
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#324-post-apiv1tripstripidfinish--запрос-завершения
+  /api/v1/trips/{tripId}/operations/{operationId}:
+    get:
+      tags:
+        - Приложение
+      operationId: getTripOperation
+      summary: Читать состояние операции
+      description: Операция должна принадлежать указанной поездке и пользователю. При опросе используйте pollAfterMs
+        и If-None-Match. Итоговый доменный отказ приходит в failure при HTTP 200. Тег версии имеет вид "o4".
+      security:
+        - RiderBearer: []
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/OperationId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Состояние операции старта или завершения.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripOperation'
+              example:
+                operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                type: FINISH
+                status: REJECTED
+                step: CHECK_FINISH_ZONE
+                failure:
+                  code: PARKING_FORBIDDEN
+                  reasonCode: NO_PARKING_ZONE
+                  message: Здесь парковка запрещена. Переставьте самокат в зону парковки
+                tripStatus: ACTIVE
+                createdAt: '2026-11-05T10:39:41.802Z'
+                updatedAt: '2026-11-05T10:39:42.310Z'
+                completedAt: '2026-11-05T10:39:42.310Z'
+                pollAfterMs: null
+        '304':
+          description: Ресурс не изменился. Тело отсутствует.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/TripNotFoundOperationNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#325-get-apiv1tripstripidoperationsoperationid--статус-операции
+  /admin/v1/trips:
+    get:
+      tags:
+        - Операторская консоль
+      operationId: searchTrips
+      summary: Найти поездки
+      description: Укажите userId, scooterId либо cityId вместе с незавершёнными статусами. Оператор видит
+        поездки из доступных ему городов.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - OPERATOR
+        - SUPPORT
+        - FINANCE
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - name: userId
+          in: query
+          schema:
+            $ref: '#/components/schemas/UuidV7'
+        - name: scooterId
+          in: query
+          schema:
+            $ref: '#/components/schemas/UuidV7'
+        - name: cityId
+          in: query
+          schema:
+            $ref: '#/components/schemas/UuidV7'
+        - $ref: '#/components/parameters/TripStatuses'
+        - name: from
+          in: query
+          description: Граница фильтра по createdAt. Вместе с другой границей задаёт окно до 31 дня.
+          schema:
+            $ref: '#/components/schemas/Timestamp'
+        - name: to
+          in: query
+          description: Граница фильтра по createdAt. Вместе с другой границей задаёт окно до 31 дня.
+          schema:
+            $ref: '#/components/schemas/Timestamp'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/AdminLimit'
+      responses:
+        '200':
+          description: Страница поездок.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTripPage'
+              example:
+                items:
+                  - tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                    status: ENDED
+                    scooterId: 018fd306-f680-7da0-bbe8-b9997f5c7c29
+                    cityId: 01900000-0000-7000-8000-000000000001
+                    createdAt: '2026-11-05T10:15:03.120Z'
+                    startedAt: '2026-11-05T10:15:05.412Z'
+                    endedAt: '2026-11-05T10:39:43.870Z'
+                    durationSec: 1478
+                    userId: 019593aa-d000-795c-8d60-be31201e69fe
+                nextCursor: null
+        '400':
+          description: |-
+            - `VALIDATION_FAILED` — Параметры или тело не прошли валидацию.
+            - `FILTER_REQUIRED` — Укажите userId, scooterId либо cityId вместе с незавершёнными статусами.
+            - `INVALID_CURSOR` — Курсор повреждён или не соответствует фильтрам.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 400
+                      code:
+                        enum:
+                          - VALIDATION_FAILED
+                          - FILTER_REQUIRED
+                          - INVALID_CURSOR
+              example:
+                type: https://api.scooter-rent.example/problems/invalid-cursor
+                title: Курсор повреждён или не соответствует фильтрам
+                status: 400
+                detail: Курсор повреждён или не соответствует фильтрам.
+                instance: /admin/v1/trips
+                code: INVALID_CURSOR
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trips/{tripId}:
+    get:
+      tags:
+        - Операторская консоль
+      operationId: getAdminTrip
+      summary: Читать карточку для разбора
+      description: Карточка включает переходы состояния, операции и шаги saga, разборы и сведения о проверке.
+        Возвращается ETag вида "v11" для операторских команд.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - OPERATOR
+        - SUPPORT
+        - FINANCE
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Карточка поездки для оператора.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTripDetails'
+              example:
+                tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                status: ENDED
+                scooterId: 018fd306-f680-7da0-bbe8-b9997f5c7c29
+                cityId: 01900000-0000-7000-8000-000000000001
+                createdAt: '2026-11-05T10:15:03.120Z'
+                startedAt: '2026-11-05T10:15:05.412Z'
+                finishRequestedAt: '2026-11-05T10:39:41.802Z'
+                endedAt: '2026-11-05T10:39:43.870Z'
+                durationSec: 1478
+                endReason: USER_FINISH
+                cancelReason: null
+                tariff:
+                  tariffId: 019c167f-cc00-722f-a2f2-211f9ee491c5
+                  tariffVersion: 12
+                  unlockFee:
+                    amountMinor: 5000
+                    currency: RUB
+                  perMinute:
+                    amountMinor: 790
+                    currency: RUB
+                authorization:
+                  authorizationId: 01a1ab34-7454-7b0b-bbb5-563bfc1e6f93
+                  status: AUTHORIZED
+                finishCheck:
+                  decision: ALLOWED
+                  reasonCode: OK
+                  checkId: 01a1ab4b-1150-7069-ae4b-0d982e85bb55
+                  policyVersion: 12
+                  violationEvidenceId: null
+                parkingPhoto:
+                  photoId: 01a1ab4a-abc0-7476-9d06-f85d8690024a
+                  status: VALIDATED
+                  flags: []
+                  rejectReason: null
+                payment:
+                  paymentId: 01a1ab4b-1150-7069-ae4b-0d982e85bb55
+                  kind: TRIP_CHARGE
+                  status: CAPTURED
+                  amount:
+                    amountMinor: 24750
+                    currency: RUB
+                fines: []
+                activeOperation: null
+                version: 11
+                userId: 019593aa-d000-795c-8d60-be31201e69fe
+                leaseId: 01a1ab34-7454-7b0b-bbb5-563bfc1e6f93
+                fencingToken: 28
+                clientStartLocation: null
+                clientFinishLocation: null
+                transitions: []
+                operations:
+                  - operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                    tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                    type: FINISH
+                    status: REJECTED
+                    step: CHECK_FINISH_ZONE
+                    failure:
+                      code: PARKING_FORBIDDEN
+                      reasonCode: NO_PARKING_ZONE
+                      message: Здесь парковка запрещена. Переставьте самокат в зону парковки
+                    tripStatus: ACTIVE
+                    createdAt: '2026-11-05T10:39:41.802Z'
+                    updatedAt: '2026-11-05T10:39:42.310Z'
+                    completedAt: '2026-11-05T10:39:42.310Z'
+                    pollAfterMs: null
+                    initiator: USER
+                    sagaSteps: []
+                reviews: []
+        '304':
+          description: Ресурс не изменился. Тело отсутствует.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TripNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trips/{tripId}/force-finish:
+    post:
+      tags:
+        - Операторская консоль
+      operationId: forceFinishTrip
+      summary: Завершить поездку вручную
+      description: Применимо к ACTIVE, ENDING и RECONCILING при сверке завершения. Команда создаёт FINISH-операцию;
+        при tryLock выполняется попытка закрыть замок. Заданное endedAt должно лежать между startedAt и текущим
+        временем.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - SUPPORT
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchTrip'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForceFinishRequest'
+            example:
+              reasonCode: DEVICE_UNREACHABLE
+              comment: Самокат не отвечает, пользователь оставил его на парковке.
+              tryLock: true
+      responses:
+        '202':
+          description: Команда принята. Location указывает на операторскую карточку; найдите в ней operationId.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            Location:
+              $ref: '#/components/headers/Location'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinishTripAccepted'
+              example:
+                operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                status: ACCEPTED
+          links:
+            ReadAdminTrip:
+              operationId: getAdminTrip
+              parameters:
+                tripId: $request.path.tripId
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TripNotFound'
+        '409':
+          description: '- `TRIP_NOT_ACTIVE` — Состояние поездки запрещает завершение.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - TRIP_NOT_ACTIVE
+              example:
+                type: https://api.scooter-rent.example/problems/trip-not-active
+                title: Состояние поездки запрещает завершение
+                status: 409
+                detail: Состояние поездки запрещает завершение.
+                instance: /admin/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/force-finish
+                code: TRIP_NOT_ACTIVE
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/IdempotencyKeyReused'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trips/{tripId}/reconciliation-decisions:
+    post:
+      tags:
+        - Операторская консоль
+      operationId: decideTripReconciliation
+      summary: Принять решение по сверке
+      description: Применимо к RECONCILING. UNLOCK_CONFIRMED и UNLOCK_NOT_EXECUTED относятся к START, LOCK_CONFIRMED,
+        RETRY_LOCK и END_WITHOUT_LOCK_CONFIRMATION относятся к FINISH.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - OPERATOR
+        - SUPPORT
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchTrip'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconciliationDecisionRequest'
+            example:
+              operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+              decision: LOCK_CONFIRMED
+              endedAt: null
+              evidence: Техник подтвердил закрытие замка.
+      responses:
+        '202':
+          description: Команда принята. Location указывает на операторскую карточку; найдите в ней operationId.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            Location:
+              $ref: '#/components/headers/Location'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationReference'
+              example:
+                operationId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                status: ACCEPTED
+          links:
+            ReadAdminTrip:
+              operationId: getAdminTrip
+              parameters:
+                tripId: $request.path.tripId
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TripNotFoundOperationNotFound'
+        '409':
+          description: '- `TRIP_NOT_RECONCILING` — Поездка вышла из состояния RECONCILING.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - TRIP_NOT_RECONCILING
+              example:
+                type: https://api.scooter-rent.example/problems/trip-not-reconciling
+                title: Поездка вышла из состояния RECONCILING
+                status: 409
+                detail: Поездка вышла из состояния RECONCILING.
+                instance: /admin/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/reconciliation-decisions
+                code: TRIP_NOT_RECONCILING
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: |-
+            - `IDEMPOTENCY_KEY_REUSED` — Запрос с тем же ключом изменён. Для нового намерения нужен новый ключ.
+            - `DECISION_NOT_APPLICABLE` — Решение не подходит типу или состоянию операции.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 422
+                      code:
+                        enum:
+                          - IDEMPOTENCY_KEY_REUSED
+                          - DECISION_NOT_APPLICABLE
+              example:
+                type: https://api.scooter-rent.example/problems/decision-not-applicable
+                title: Решение не подходит типу или состоянию операции
+                status: 422
+                detail: Решение не подходит типу или состоянию операции.
+                instance: /admin/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/reconciliation-decisions
+                code: DECISION_NOT_APPLICABLE
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trip-reviews:
+    get:
+      tags:
+        - Операторская консоль
+      operationId: listTripReviews
+      summary: Читать очередь ручного разбора
+      description: Записи сортируются по приоритету, затем по времени создания. В поле version содержится версия
+        для команды решения.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - OPERATOR
+        - SUPPORT
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReviewStatus'
+            default: OPEN
+        - name: reason
+          in: query
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/ReviewReason'
+          style: form
+          explode: false
+        - name: cityId
+          in: query
+          schema:
+            $ref: '#/components/schemas/UuidV7'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/AdminLimit'
+      responses:
+        '200':
+          description: Страница очереди.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripReviewPage'
+              example:
+                items:
+                  - reviewId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                    tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                    userId: 019593aa-d000-795c-8d60-be31201e69fe
+                    cityId: 01900000-0000-7000-8000-000000000001
+                    reason: PHOTO_MISSING
+                    priority: 2
+                    status: OPEN
+                    details: {}
+                    createdAt: '2026-11-05T10:39:43.870Z'
+                    version: 7
+                nextCursor: null
+        '400':
+          $ref: '#/components/responses/ValidationFailedInvalidCursor'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trip-reviews/{reviewId}/decision:
+    post:
+      tags:
+        - Операторская консоль
+      operationId: resolveTripReview
+      summary: Закрыть ручной разбор
+      description: Команда записывает решение и переводит запись в RESOLVED. Если решение требует штрафа, FINANCE
+        создаёт его через отдельный контракт Billing.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - OPERATOR
+        - SUPPORT
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/ReviewId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatchReview'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveTripReviewRequest'
+            example:
+              resolution: NO_VIOLATION
+              comment: Проверка парковки не выявила нарушений.
+      responses:
+        '200':
+          description: Разбор закрыт, в ETag возвращена новая версия.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripReviewResolved'
+              example:
+                reviewId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                status: RESOLVED
+                resolution: NO_VIOLATION
+                version: 8
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '- `REVIEW_NOT_FOUND` — Запись ручного разбора отсутствует.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 404
+                      code:
+                        enum:
+                          - REVIEW_NOT_FOUND
+              example:
+                type: https://api.scooter-rent.example/problems/review-not-found
+                title: Запись ручного разбора отсутствует
+                status: 404
+                detail: Запись ручного разбора отсутствует.
+                instance: /admin/v1/trip-reviews/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/decision
+                code: REVIEW_NOT_FOUND
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '409':
+          description: '- `REVIEW_ALREADY_RESOLVED` — Разбор уже закрыт.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - REVIEW_ALREADY_RESOLVED
+              example:
+                type: https://api.scooter-rent.example/problems/review-already-resolved
+                title: Разбор уже закрыт
+                status: 409
+                detail: Разбор уже закрыт.
+                instance: /admin/v1/trip-reviews/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/decision
+                code: REVIEW_ALREADY_RESOLVED
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: |-
+            - `IDEMPOTENCY_KEY_REUSED` — Запрос с тем же ключом изменён. Для нового намерения нужен новый ключ.
+            - `RESOLUTION_NOT_APPLICABLE` — Закройте разбор сверки через reconciliation-decisions.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 422
+                      code:
+                        enum:
+                          - IDEMPOTENCY_KEY_REUSED
+                          - RESOLUTION_NOT_APPLICABLE
+              example:
+                type: https://api.scooter-rent.example/problems/resolution-not-applicable
+                title: Закройте разбор сверки через reconciliation-decisions
+                status: 422
+                detail: Закройте разбор сверки через reconciliation-decisions.
+                instance: /admin/v1/trip-reviews/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/decision
+                code: RESOLUTION_NOT_APPLICABLE
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /admin/v1/trips/{tripId}/saga-steps/{stepId}/retry:
+    post:
+      tags:
+        - Операторская консоль
+      operationId: retrySagaStep
+      summary: Вернуть шаг saga в очередь
+      description: В одной транзакции шаг переходит из DEAD в PENDING. Счётчик попыток обнуляется, срок исполнения
+        обновляется.
+      security:
+        - OperatorBearer: []
+      x-roles:
+        - ADMIN
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+        - $ref: '#/components/parameters/StepId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetrySagaStepRequest'
+            example:
+              comment: Платёжный шлюз восстановлен.
+      responses:
+        '200':
+          description: Шаг поставлен в очередь.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SagaStepRetried'
+              example:
+                stepId: 01a1ab4b-00ea-71cb-8671-174494d6493c
+                status: PENDING
+                attempt: 0
+        '400':
+          $ref: '#/components/responses/ValidationFailedIdempotencyKeyRequired'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: |-
+            - `TRIP_NOT_FOUND` — Поездка отсутствует или недоступна пользователю.
+            - `STEP_NOT_FOUND` — Шаг отсутствует в указанной поездке.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 404
+                      code:
+                        enum:
+                          - TRIP_NOT_FOUND
+                          - STEP_NOT_FOUND
+              example:
+                type: https://api.scooter-rent.example/problems/step-not-found
+                title: Шаг отсутствует в указанной поездке
+                status: 404
+                detail: Шаг отсутствует в указанной поездке.
+                instance: /admin/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/saga-steps/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/retry
+                code: STEP_NOT_FOUND
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '409':
+          description: '- `STEP_NOT_RETRYABLE` — Ручной повтор доступен для шага в состоянии DEAD.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 409
+                      code:
+                        enum:
+                          - STEP_NOT_RETRYABLE
+              example:
+                type: https://api.scooter-rent.example/problems/step-not-retryable
+                title: Ручной повтор доступен для шага в состоянии DEAD
+                status: 409
+                detail: Ручной повтор доступен для шага в состоянии DEAD.
+                instance: /admin/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/saga-steps/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c/retry
+                code: STEP_NOT_RETRYABLE
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/IdempotencyKeyReused'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#326-операторские-эндпоинты-компактно
+  /internal/v1/trips/{tripId}:
+    get:
+      tags:
+        - Межсервисный API
+      operationId: getTripStatusForBilling
+      summary: Читать состояние поездки при сверке авторизации
+      description: Только Billing Reconciliation Worker. При 404 кейс направляется FINANCE; при 503 Billing
+        сохраняет hold и откладывает проверку на 5 минут. Маршрут доступен по mTLS внутри платформы.
+      security:
+        - ServiceMtls: []
+      servers:
+        - url: https://trip-api.scooter.internal
+          description: Прямой вызов внутри платформы с mTLS.
+      x-allowed-callers:
+        - billing-reconciliation-worker
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - $ref: '#/components/parameters/Tracestate'
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TripId'
+      responses:
+        '200':
+          description: Минимальная проекция актуального состояния поездки.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalTripStatus'
+              example:
+                tripId: 01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                userId: 019593aa-d000-795c-8d60-be31201e69fe
+                status: CANCELLED
+                authorizationId: 01a1ab34-7454-7b0b-bbb5-563bfc1e6f93
+                startedAt: null
+                endedAt: null
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '403':
+          description: '- `CALLER_NOT_ALLOWED` — mTLS-идентичность вызывающего отсутствует в allowlist.'
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Problem'
+                  - properties:
+                      status:
+                        const: 403
+                      code:
+                        enum:
+                          - CALLER_NOT_ALLOWED
+              example:
+                type: https://api.scooter-rent.example/problems/caller-not-allowed
+                title: mTLS-идентичность вызывающего отсутствует в allowlist
+                status: 403
+                detail: mTLS-идентичность вызывающего отсутствует в allowlist.
+                instance: /internal/v1/trips/01a1ab34-70d0-7a4d-b218-2530bb1d6d5c
+                code: CALLER_NOT_ALLOWED
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            traceparent:
+              $ref: '#/components/headers/Traceparent'
+            tracestate:
+              $ref: '#/components/headers/Tracestate'
+        '404':
+          $ref: '#/components/responses/TripNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+      externalDocs:
+        description: Бизнес-правила и примеры
+        url: ../services/trip-service.md#327-get-internalv1tripstripid--статус-поездки-для-сверки-hold-добавлен
+components:
+  securitySchemes:
+    RiderBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT User Service, sub = userId. Ресурс должен принадлежать пользователю.
+    OperatorBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT корпоративного OIDC IdP после MFA. Проверяются роль и город.
+    ServiceMtls:
+      type: mutualTLS
+      description: Проверка SPIFFE SAN. Допустимый контейнер указан в x-allowed-callers.
+  parameters:
+    TripId:
+      name: tripId
+      in: path
+      required: true
+      description: Идентификатор поездки.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+    OperationId:
+      name: operationId
+      in: path
+      required: true
+      description: Идентификатор операции внутри поездки.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+    ReviewId:
+      name: reviewId
+      in: path
+      required: true
+      description: Идентификатор записи ручного разбора.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+    StepId:
+      name: stepId
+      in: path
+      required: true
+      description: Идентификатор шага saga внутри поездки.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        $ref: '#/components/schemas/Cursor'
+    TripStatuses:
+      name: status
+      in: query
+      schema:
+        type: array
+        items:
+          $ref: '#/components/schemas/TripStatus'
+      style: form
+      explode: false
+    PublicLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+    AdminLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Один ключ на намерение. Запись хранится 24 часа; при повторе сохраняются тело и результат.
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9_-]{8,64}$
+        minLength: 8
+        maxLength: 64
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: Тег версии из предыдущего ответа.
+      schema:
+        type: string
+    IfMatchTrip:
+      name: If-Match
+      in: header
+      required: true
+      description: Тег поездки из ETag карточки.
+      schema:
+        type: string
+        pattern: ^"v[0-9]+"$
+    IfMatchReview:
+      name: If-Match
+      in: header
+      required: true
+      description: Тег версии разбора, например "7" для version = 7 в очереди.
+      schema:
+        type: string
+        pattern: ^"[0-9]+"$
+    Traceparent:
+      name: traceparent
+      in: header
+      description: Контекст трассировки W3C.
+      schema:
+        type: string
+    Tracestate:
+      name: tracestate
+      in: header
+      description: Дополнительный контекст трассировки W3C.
+      schema:
+        type: string
+    RequestId:
+      name: X-Request-Id
+      in: header
+      description: Создаётся Gateway или внутренним клиентом.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+  headers:
+    ETag:
+      description: Сильный тег текущей версии.
+      schema:
+        type: string
+    RetryAfter:
+      description: Интервал в секундах.
+      schema:
+        type: integer
+        minimum: 0
+    Replayed:
+      description: Присутствует, когда возвращён сохранённый результат команды.
+      schema:
+        type: string
+        const: 'true'
+    RequestId:
+      description: Идентификатор запроса для корреляции.
+      schema:
+        $ref: '#/components/schemas/UuidV7'
+    Traceparent:
+      description: Контекст трассировки W3C.
+      schema:
+        type: string
+    Tracestate:
+      description: Дополнительный контекст трассировки W3C.
+      schema:
+        type: string
+    Location:
+      description: Относительный URL для получения результата.
+      schema:
+        type: string
+        format: uri-reference
+  responses:
+    ValidationFailedIdempotencyKeyRequired:
+      description: |-
+        - `VALIDATION_FAILED` — Параметры или тело не прошли валидацию.
+        - `IDEMPOTENCY_KEY_REQUIRED` — Для команды отсутствует Idempotency-Key.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 400
+                  code:
+                    enum:
+                      - VALIDATION_FAILED
+                      - IDEMPOTENCY_KEY_REQUIRED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    Unauthenticated:
+      description: '- `UNAUTHENTICATED` — JWT отсутствует, просрочен или имеет неверную подпись.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 401
+                  code:
+                    enum:
+                      - UNAUTHENTICATED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    PayloadTooLarge:
+      description: '- `PAYLOAD_TOO_LARGE` — Тело превышает лимит маршрута.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 413
+                  code:
+                    enum:
+                      - PAYLOAD_TOO_LARGE
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    UnsupportedMediaType:
+      description: '- `UNSUPPORTED_MEDIA_TYPE` — Команда ожидает application/json.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 415
+                  code:
+                    enum:
+                      - UNSUPPORTED_MEDIA_TYPE
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    IdempotencyKeyReused:
+      description: '- `IDEMPOTENCY_KEY_REUSED` — Запрос с тем же ключом изменён. Для нового намерения нужен
+        новый ключ.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 422
+                  code:
+                    enum:
+                      - IDEMPOTENCY_KEY_REUSED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    RateLimited:
+      description: '- `RATE_LIMITED` — Исчерпана квота Gateway. Повторите запрос после Retry-After.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 429
+                  code:
+                    enum:
+                      - RATE_LIMITED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+    InternalError:
+      description: '- `INTERNAL_ERROR` — Непредвиденная ошибка обработки.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 500
+                  code:
+                    enum:
+                      - INTERNAL_ERROR
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    DependencyUnavailable:
+      description: '- `DEPENDENCY_UNAVAILABLE` — Trip DB недоступна или переключается на реплику. Retry-After:
+        1.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 503
+                  code:
+                    enum:
+                      - DEPENDENCY_UNAVAILABLE
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+    UpstreamTimeout:
+      description: '- `UPSTREAM_TIMEOUT` — Gateway не дождался ответа Trip API. Повторяйте команду с тем же
+        ключом.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 504
+                  code:
+                    enum:
+                      - UPSTREAM_TIMEOUT
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    ValidationFailedInvalidCursor:
+      description: |-
+        - `VALIDATION_FAILED` — Параметры или тело не прошли валидацию.
+        - `INVALID_CURSOR` — Курсор повреждён или не соответствует фильтрам.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 400
+                  code:
+                    enum:
+                      - VALIDATION_FAILED
+                      - INVALID_CURSOR
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    ValidationFailed:
+      description: '- `VALIDATION_FAILED` — Параметры или тело не прошли валидацию.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 400
+                  code:
+                    enum:
+                      - VALIDATION_FAILED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    TripNotFound:
+      description: '- `TRIP_NOT_FOUND` — Поездка отсутствует или недоступна пользователю.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 404
+                  code:
+                    enum:
+                      - TRIP_NOT_FOUND
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    TripNotFoundOperationNotFound:
+      description: |-
+        - `TRIP_NOT_FOUND` — Поездка отсутствует или недоступна пользователю.
+        - `OPERATION_NOT_FOUND` — Операция отсутствует в указанной поездке.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 404
+                  code:
+                    enum:
+                      - TRIP_NOT_FOUND
+                      - OPERATION_NOT_FOUND
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    Forbidden:
+      description: '- `FORBIDDEN` — Операция недоступна роли или город ресурса вне cityIds.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 403
+                  code:
+                    enum:
+                      - FORBIDDEN
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+    PreconditionFailed:
+      description: '- `PRECONDITION_FAILED` — Версия изменилась. В ответе актуальный ETag.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 412
+                  code:
+                    enum:
+                      - PRECONDITION_FAILED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+        ETag:
+          $ref: '#/components/headers/ETag'
+    PreconditionRequired:
+      description: '- `PRECONDITION_REQUIRED` — Отсутствует обязательный If-Match.'
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - properties:
+                  status:
+                    const: 428
+                  code:
+                    enum:
+                      - PRECONDITION_REQUIRED
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+        traceparent:
+          $ref: '#/components/headers/Traceparent'
+        tracestate:
+          $ref: '#/components/headers/Tracestate'
+  schemas:
+    UuidV7:
+      type: string
+      format: uuid
+      pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$
+    Cursor:
+      type: string
+      minLength: 1
+      description: Непрозрачный base64url. Передаётся без изменений вместе с прежними фильтрами.
+    TripStatus:
+      type: string
+      enum:
+        - PREPARING
+        - STARTING
+        - ACTIVE
+        - ENDING
+        - ENDED
+        - CANCELLED
+        - RECONCILING
+    OperationStatus:
+      type: string
+      enum:
+        - ACCEPTED
+        - CHECKING
+        - AUTHORIZING
+        - UNLOCKING
+        - COMPLETED
+        - CANCELLED
+        - RECONCILING
+        - CHECKING_PARKING
+        - LOCKING
+        - REJECTED
+    ReviewReason:
+      type: string
+      enum:
+        - PHOTO_MISSING
+        - PHOTO_REJECTED
+        - PHOTO_FLAGGED
+        - PHOTO_OWNERSHIP_MISMATCH
+        - PHOTO_LATE_STATUS
+        - PHOTO_NOT_PROCESSED
+        - LOCK_UNCONFIRMED
+        - RECONCILIATION_TIMEOUT
+        - FORCE_FINISHED
+        - STEP_DEAD
+    ReviewStatus:
+      type: string
+      enum:
+        - OPEN
+        - RESOLVED
+        - AUTO_CLOSED
+    ReviewDecision:
+      type: string
+      enum:
+        - NO_VIOLATION
+        - VIOLATION_CONFIRMED
+        - PHOTO_FRAUD_SUSPECTED
+        - DEVICE_FAULT
+        - DUPLICATE
+    Money:
+      type: object
+      required:
+        - amountMinor
+        - currency
+      properties:
+        amountMinor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+    ClientLocation:
+      type: object
+      required:
+        - lat
+        - lon
+        - accuracyM
+        - capturedAt
+      properties:
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+        lon:
+          type: number
+          minimum: -180
+          maximum: 180
+        accuracyM:
+          type: number
+          minimum: 0
+          maximum: 5000
+        capturedAt:
+          $ref: '#/components/schemas/Timestamp'
+          description: Не позже серверного времени плюс 5 минут.
+    StartTripRequest:
+      type: object
+      required:
+        - scooterId
+      properties:
+        scooterId:
+          $ref: '#/components/schemas/UuidV7'
+        clientLocation:
+          anyOf:
+            - $ref: '#/components/schemas/ClientLocation'
+            - type: 'null'
+    FinishTripRequest:
+      type: object
+      properties:
+        parkingPhotoId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        photoSkipReason:
+          anyOf:
+            - type: string
+              enum:
+                - PHOTO_SERVICE_UNAVAILABLE
+                - CAMERA_UNAVAILABLE
+            - type: 'null'
+        clientLocation:
+          anyOf:
+            - $ref: '#/components/schemas/ClientLocation'
+            - type: 'null'
+      oneOf:
+        - required:
+            - parkingPhotoId
+          properties:
+            parkingPhotoId:
+              $ref: '#/components/schemas/UuidV7'
+            photoSkipReason:
+              type: 'null'
+        - required:
+            - photoSkipReason
+          properties:
+            photoSkipReason:
+              type: string
+              enum:
+                - PHOTO_SERVICE_UNAVAILABLE
+                - CAMERA_UNAVAILABLE
+            parkingPhotoId:
+              type: 'null'
+    StartTripAccepted:
+      type: object
+      required:
+        - tripId
+        - operationId
+        - status
+      properties:
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          const: PREPARING
+    FinishTripAccepted:
+      type: object
+      required:
+        - operationId
+        - status
+      properties:
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          const: ACCEPTED
+    OperationReference:
+      type: object
+      required:
+        - operationId
+        - status
+      properties:
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+    TripSummary:
+      type: object
+      required:
+        - tripId
+        - status
+        - scooterId
+        - cityId
+        - createdAt
+        - startedAt
+        - endedAt
+        - durationSec
+      properties:
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          $ref: '#/components/schemas/TripStatus'
+        scooterId:
+          $ref: '#/components/schemas/UuidV7'
+        cityId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        startedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        durationSec:
+          type:
+            - integer
+            - 'null'
+          minimum: 0
+    TripPage:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TripSummary'
+        nextCursor:
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
+    AdminTripSummary:
+      type: object
+      required:
+        - tripId
+        - status
+        - scooterId
+        - cityId
+        - createdAt
+        - startedAt
+        - endedAt
+        - durationSec
+        - userId
+      properties:
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          $ref: '#/components/schemas/TripStatus'
+        scooterId:
+          $ref: '#/components/schemas/UuidV7'
+        cityId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        startedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        durationSec:
+          type:
+            - integer
+            - 'null'
+          minimum: 0
+        userId:
+          $ref: '#/components/schemas/UuidV7'
+    AdminTripPage:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminTripSummary'
+        nextCursor:
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
+    Tariff:
+      type: object
+      required:
+        - tariffId
+        - tariffVersion
+        - unlockFee
+        - perMinute
+      properties:
+        tariffId:
+          $ref: '#/components/schemas/UuidV7'
+        tariffVersion:
+          type: integer
+          minimum: 1
+        unlockFee:
+          $ref: '#/components/schemas/Money'
+        perMinute:
+          $ref: '#/components/schemas/Money'
+    Authorization:
+      type: object
+      required:
+        - authorizationId
+        - status
+      properties:
+        authorizationId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          description: Состояние авторизации из Billing.
+    FinishCheck:
+      type: object
+      required:
+        - decision
+        - reasonCode
+      properties:
+        decision:
+          type: string
+          enum:
+            - ALLOWED
+            - ALLOWED_WITH_VIOLATION
+            - FORBIDDEN
+            - NOT_CHECKED
+        reasonCode:
+          type:
+            - string
+            - 'null'
+    ParkingPhoto:
+      type: object
+      required:
+        - photoId
+        - status
+        - flags
+      properties:
+        photoId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        status:
+          type: string
+          enum:
+            - PENDING
+            - VALIDATED
+            - REJECTED
+            - MISSING
+        flags:
+          type: array
+          items:
+            type: string
+    Payment:
+      type: object
+      required:
+        - paymentId
+        - kind
+        - status
+        - amount
+      properties:
+        paymentId:
+          $ref: '#/components/schemas/UuidV7'
+        kind:
+          type: string
+          const: TRIP_CHARGE
+        status:
+          type: string
+          description: Состояние списания из Billing.
+        amount:
+          $ref: '#/components/schemas/Money'
+    Fine:
+      type: object
+      required:
+        - fineId
+        - status
+        - amount
+        - reasonCode
+        - photoIds
+        - issuedAt
+      properties:
+        fineId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          enum:
+            - ISSUED
+            - APPEALED
+            - UPHELD
+            - CANCELLED
+            - PAID
+        amount:
+          $ref: '#/components/schemas/Money'
+        reasonCode:
+          type:
+            - string
+            - 'null'
+        photoIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/UuidV7'
+        issuedAt:
+          $ref: '#/components/schemas/Timestamp'
+    OperationSummary:
+      type: object
+      required:
+        - operationId
+        - type
+        - status
+      properties:
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        type:
+          type: string
+          enum:
+            - START
+            - FINISH
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+    TripDetails:
+      type: object
+      required:
+        - tripId
+        - status
+        - scooterId
+        - cityId
+        - createdAt
+        - startedAt
+        - endedAt
+        - durationSec
+        - finishRequestedAt
+        - endReason
+        - cancelReason
+        - tariff
+        - authorization
+        - finishCheck
+        - parkingPhoto
+        - payment
+        - fines
+        - activeOperation
+        - version
+      properties:
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          $ref: '#/components/schemas/TripStatus'
+        scooterId:
+          $ref: '#/components/schemas/UuidV7'
+        cityId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        startedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        durationSec:
+          type:
+            - integer
+            - 'null'
+          minimum: 0
+        finishRequestedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        endReason:
+          anyOf:
+            - type: string
+              enum:
+                - USER_FINISH
+                - SUPPORT_FORCE_FINISH
+            - type: 'null'
+        cancelReason:
+          type:
+            - string
+            - 'null'
+        tariff:
+          anyOf:
+            - $ref: '#/components/schemas/Tariff'
+            - type: 'null'
+        authorization:
+          anyOf:
+            - $ref: '#/components/schemas/Authorization'
+            - type: 'null'
+        finishCheck:
+          anyOf:
+            - $ref: '#/components/schemas/FinishCheck'
+            - type: 'null'
+        parkingPhoto:
+          anyOf:
+            - $ref: '#/components/schemas/ParkingPhoto'
+            - type: 'null'
+        payment:
+          anyOf:
+            - $ref: '#/components/schemas/Payment'
+            - type: 'null'
+        fines:
+          type: array
+          items:
+            $ref: '#/components/schemas/Fine'
+        activeOperation:
+          anyOf:
+            - $ref: '#/components/schemas/OperationSummary'
+            - type: 'null'
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+    OperationFailure:
+      type: object
+      required:
+        - code
+        - reasonCode
+        - message
+      properties:
+        code:
+          type: string
+          description: 'Для START: USER_NOT_ELIGIBLE, SCOOTER_NOT_FOUND, SCOOTER_NOT_AVAILABLE, SCOOTER_OFFLINE,
+            MEASUREMENT_STALE, START_ZONE_FORBIDDEN, QUOTE_UNAVAILABLE, PAYMENT_DECLINED, PAYMENT_TIMEOUT,
+            UNLOCK_FAILED, DEPENDENCY_UNAVAILABLE. Для FINISH: PARKING_FORBIDDEN, LOCATION_INACCURATE.'
+        reasonCode:
+          type:
+            - string
+            - 'null'
+          description: Уточнение из Geofence или Billing.
+        message:
+          type: string
+    TripOperation:
+      type: object
+      required:
+        - operationId
+        - type
+        - status
+        - tripId
+        - step
+        - failure
+        - tripStatus
+        - createdAt
+        - updatedAt
+        - completedAt
+        - pollAfterMs
+      properties:
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        type:
+          type: string
+          enum:
+            - START
+            - FINISH
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        step:
+          type:
+            - string
+            - 'null'
+        failure:
+          anyOf:
+            - $ref: '#/components/schemas/OperationFailure'
+            - type: 'null'
+        tripStatus:
+          $ref: '#/components/schemas/TripStatus'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+        completedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        pollAfterMs:
+          type:
+            - integer
+            - 'null'
+          minimum: 1
+      allOf:
+        - if:
+            properties:
+              type:
+                const: START
+          then:
+            properties:
+              status:
+                type: string
+                enum:
+                  - ACCEPTED
+                  - CHECKING
+                  - AUTHORIZING
+                  - UNLOCKING
+                  - COMPLETED
+                  - CANCELLED
+                  - RECONCILING
+        - if:
+            properties:
+              type:
+                const: FINISH
+          then:
+            properties:
+              status:
+                type: string
+                enum:
+                  - ACCEPTED
+                  - CHECKING_PARKING
+                  - LOCKING
+                  - COMPLETED
+                  - REJECTED
+                  - RECONCILING
+    AdminFinishCheck:
+      type: object
+      required:
+        - decision
+        - reasonCode
+        - checkId
+        - policyVersion
+        - violationEvidenceId
+      properties:
+        decision:
+          type: string
+          enum:
+            - ALLOWED
+            - ALLOWED_WITH_VIOLATION
+            - FORBIDDEN
+            - NOT_CHECKED
+        reasonCode:
+          type:
+            - string
+            - 'null'
+        checkId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        policyVersion:
+          type:
+            - integer
+            - 'null'
+          minimum: 1
+        violationEvidenceId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+    AdminParkingPhoto:
+      type: object
+      required:
+        - photoId
+        - status
+        - flags
+        - rejectReason
+      properties:
+        photoId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        status:
+          type: string
+          enum:
+            - PENDING
+            - VALIDATED
+            - REJECTED
+            - MISSING
+        flags:
+          type: array
+          items:
+            type: string
+        rejectReason:
+          type:
+            - string
+            - 'null'
+    TripTransition:
+      type: object
+      required:
+        - transitionId
+        - fromStatus
+        - toStatus
+        - tripVersion
+        - operationId
+        - cause
+        - actorType
+        - actorId
+        - occurredAt
+      properties:
+        transitionId:
+          $ref: '#/components/schemas/UuidV7'
+        fromStatus:
+          anyOf:
+            - $ref: '#/components/schemas/TripStatus'
+            - type: 'null'
+        toStatus:
+          $ref: '#/components/schemas/TripStatus'
+        tripVersion:
+          type: integer
+          format: int64
+          minimum: 0
+        operationId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        cause:
+          type: string
+          enum:
+            - USER_COMMAND
+            - STEP_RESULT
+            - EVENT
+            - TIMEOUT
+            - ADMIN_DECISION
+        actorType:
+          type: string
+          enum:
+            - USER
+            - SYSTEM
+            - OPERATOR
+        actorId:
+          type:
+            - string
+            - 'null'
+        occurredAt:
+          $ref: '#/components/schemas/Timestamp'
+    SagaStepSummary:
+      type: object
+      required:
+        - stepId
+        - type
+        - status
+        - attempt
+        - lastError
+      properties:
+        stepId:
+          $ref: '#/components/schemas/UuidV7'
+        type:
+          type: string
+        status:
+          type: string
+          enum:
+            - PENDING
+            - RUNNING
+            - RETRY
+            - WAITING
+            - DONE
+            - FAILED
+            - DEAD
+            - CANCELLED
+        attempt:
+          type: integer
+          minimum: 0
+        lastError:
+          type:
+            - string
+            - 'null'
+    AdminTripOperation:
+      allOf:
+        - $ref: '#/components/schemas/TripOperation'
+        - type: object
+          required:
+            - initiator
+            - sagaSteps
+          properties:
+            initiator:
+              type: string
+              enum:
+                - USER
+                - OPERATOR
+            sagaSteps:
+              type: array
+              items:
+                $ref: '#/components/schemas/SagaStepSummary'
+    AdminTripDetails:
+      allOf:
+        - $ref: '#/components/schemas/TripDetails'
+        - type: object
+          required:
+            - userId
+            - leaseId
+            - fencingToken
+            - clientStartLocation
+            - clientFinishLocation
+            - finishCheck
+            - parkingPhoto
+            - transitions
+            - operations
+            - reviews
+          properties:
+            userId:
+              $ref: '#/components/schemas/UuidV7'
+            leaseId:
+              anyOf:
+                - $ref: '#/components/schemas/UuidV7'
+                - type: 'null'
+            fencingToken:
+              type:
+                - integer
+                - 'null'
+              format: int64
+              minimum: 0
+            clientStartLocation:
+              anyOf:
+                - $ref: '#/components/schemas/ClientLocation'
+                - type: 'null'
+            clientFinishLocation:
+              anyOf:
+                - $ref: '#/components/schemas/ClientLocation'
+                - type: 'null'
+            finishCheck:
+              anyOf:
+                - $ref: '#/components/schemas/AdminFinishCheck'
+                - type: 'null'
+            parkingPhoto:
+              anyOf:
+                - $ref: '#/components/schemas/AdminParkingPhoto'
+                - type: 'null'
+            transitions:
+              type: array
+              items:
+                $ref: '#/components/schemas/TripTransition'
+            operations:
+              type: array
+              items:
+                $ref: '#/components/schemas/AdminTripOperation'
+            reviews:
+              type: array
+              items:
+                $ref: '#/components/schemas/TripReview'
+    TripReview:
+      type: object
+      required:
+        - reviewId
+        - tripId
+        - userId
+        - cityId
+        - reason
+        - priority
+        - status
+        - details
+        - createdAt
+        - version
+      properties:
+        reviewId:
+          $ref: '#/components/schemas/UuidV7'
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        userId:
+          $ref: '#/components/schemas/UuidV7'
+        cityId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        reason:
+          $ref: '#/components/schemas/ReviewReason'
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 3
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        details:
+          type: object
+          description: 'Контекст по причине разбора: photoId, flags, finishCheck, violationEvidenceId, stepId
+            или fineIds.'
+          properties:
+            photoId:
+              $ref: '#/components/schemas/UuidV7'
+            flags:
+              type: array
+              items:
+                type: string
+            finishCheck:
+              $ref: '#/components/schemas/AdminFinishCheck'
+            violationEvidenceId:
+              $ref: '#/components/schemas/UuidV7'
+            stepId:
+              $ref: '#/components/schemas/UuidV7'
+            fineIds:
+              type: array
+              items:
+                $ref: '#/components/schemas/UuidV7'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+    TripReviewPage:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TripReview'
+        nextCursor:
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
+    ForceFinishRequest:
+      type: object
+      required:
+        - reasonCode
+        - comment
+      properties:
+        reasonCode:
+          type: string
+          enum:
+            - DEVICE_UNREACHABLE
+            - APP_FAILURE
+            - USER_REQUEST
+            - FRAUD_SUSPECTED
+            - OTHER
+        comment:
+          type: string
+          minLength: 10
+          maxLength: 500
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        tryLock:
+          type: boolean
+          default: true
+    ReconciliationDecisionRequest:
+      type: object
+      required:
+        - operationId
+        - decision
+        - evidence
+      properties:
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        decision:
+          type: string
+          enum:
+            - UNLOCK_CONFIRMED
+            - UNLOCK_NOT_EXECUTED
+            - LOCK_CONFIRMED
+            - RETRY_LOCK
+            - END_WITHOUT_LOCK_CONFIRMATION
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        evidence:
+          type: string
+          minLength: 10
+          maxLength: 1000
+    ResolveTripReviewRequest:
+      type: object
+      required:
+        - resolution
+        - comment
+      properties:
+        resolution:
+          $ref: '#/components/schemas/ReviewDecision'
+        comment:
+          type: string
+          minLength: 10
+          maxLength: 1000
+    TripReviewResolved:
+      type: object
+      required:
+        - reviewId
+        - status
+        - resolution
+        - version
+      properties:
+        reviewId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          const: RESOLVED
+        resolution:
+          $ref: '#/components/schemas/ReviewDecision'
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+    RetrySagaStepRequest:
+      type: object
+      required:
+        - comment
+      properties:
+        comment:
+          type: string
+          minLength: 1
+          maxLength: 500
+    SagaStepRetried:
+      type: object
+      required:
+        - stepId
+        - status
+        - attempt
+      properties:
+        stepId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          const: PENDING
+        attempt:
+          type: integer
+          const: 0
+    InternalTripStatus:
+      type: object
+      required:
+        - tripId
+        - userId
+        - status
+        - authorizationId
+        - startedAt
+        - endedAt
+      properties:
+        tripId:
+          $ref: '#/components/schemas/UuidV7'
+        userId:
+          $ref: '#/components/schemas/UuidV7'
+        status:
+          type: string
+          description: Известные значения перечислены в TripStatus. Неизвестное значение Billing трактует как
+            незавершённую поездку.
+          examples:
+            - CANCELLED
+        authorizationId:
+          anyOf:
+            - $ref: '#/components/schemas/UuidV7'
+            - type: 'null'
+        startedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        endedAt:
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+    FieldError:
+      type: object
+      required:
+        - field
+        - code
+        - message
+      properties:
+        field:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - code
+        - traceId
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+          pattern: ^[A-Z][A-Z0-9_]*$
+        traceId:
+          type: string
+          pattern: ^[0-9a-f]{32}$
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+        activeTripId:
+          $ref: '#/components/schemas/UuidV7'
+        operationId:
+          $ref: '#/components/schemas/UuidV7'
+        retryAfterSec:
+          type: integer
+          minimum: 0

@@ -1,7 +1,7 @@
 @startuml c2-telemetry
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Telemetry Service — контейнеры
+title Telemetry Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(operator, "Оператор", "Разбор споров и инцидентов")
@@ -9,6 +9,7 @@ System_Ext(scooter, "Бортовая система самоката", "GPS, з
 
 System_Boundary(platform, "Платформа аренды самокатов") {
   ContainerQueue(mqtt, "Канал устройств", "MQTT Broker, EMQX-кластер, mTLS", "devices/{scooterId}/telemetry")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "JWT оператора, квоты; /internal/v1 не публикует")
   Container(vault, "Хранилище секретов", "HashiCorp Vault Transit (платформа DevOps)", "Версии ключа Ed25519 подписи измерений")
 
@@ -33,7 +34,8 @@ Rel(telemetry_ingestor, kafka, "LocationObserved после коммита", "Ka
 Rel(telemetry_api, telemetry_db, "Чтение; запись аудита", "SQL")
 Rel(kafka, fleet_event_worker, "LocationObserved", "Kafka")
 Rel(kafka, discovery_projector, "LocationObserved", "Kafka")
-Rel(operator, gateway, "История перемещений", "HTTPS/JSON")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "История перемещений", "HTTPS/JSON")
 Rel(gateway, telemetry_api, "История: /admin/v1/telemetry/...", "HTTPS/JSON")
 Rel(fleet_api, telemetry_api, "Последнее измерение (резерв)", "HTTPS/JSON, mTLS")
 Rel(discovery_projector, telemetry_api, "Snapshot положений", "HTTPS/JSON, mTLS")

@@ -17,11 +17,11 @@
 4. **TimescaleDB для временного ряда.** Гипертаблица с чанками по 1 ч и колоночным сжатием, сырые данные 30 дней, минутный continuous aggregate 1 год; последнее подписанное измерение — в отдельной узкой UNLOGGED-таблице ([4.1](#41-почему-postgresql--timescaledb)).
 5. **Положение — персональные данные.** История доступна только ролям `OPERATOR`/`SUPPORT`/`ADMIN`, окно ≤ 24 ч, обязательная причина, аудит по принципу fail-closed: нет записи аудита — нет данных.
 
-## 1. Контейнеры (C2)
+## 1. Контейнеры сервиса
 
-![C2 Telemetry Service](../../diagrams/rendered/services/telemetry/c2-telemetry.svg)
+Фрагмент общей C2 показывает контейнеры Telemetry Service и их связи с соседями. [C2 платформы](../../diagrams/rendered/c4-containers.svg) · [Исходник PlantUML](../../diagrams/services/telemetry/c2-telemetry.puml)
 
-Исходник: [c2-telemetry.puml](../../diagrams/services/telemetry/c2-telemetry.puml).
+![Контейнеры и связи Telemetry Service](../../diagrams/rendered/services/telemetry/c2-telemetry.svg)
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |

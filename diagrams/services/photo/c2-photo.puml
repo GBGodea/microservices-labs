@@ -1,7 +1,7 @@
 @startuml c2-photo
 !pragma layout smetana
 !include <C4/C4_Container>
-title C4 — C2: Photo Service — контейнеры
+title Photo Service: контейнеры и связи · фрагмент C2 платформы
 LAYOUT_TOP_DOWN()
 
 Person(rider, "Пользователь", "Фотографирует парковку, повреждения, доказательства для обжалования")
@@ -9,6 +9,7 @@ Person(operator, "Оператор", "Разбирает спорные фото
 
 System_Boundary(platform, "Платформа аренды самокатов") {
   Container(app, "Мобильное приложение", "iOS / Android", "Камера, SHA-256 файла, загрузка по presigned URL")
+  Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "Проверка JWT, квоты, маршрут /api/v1/photos/~*~*")
   Container(user_api, "User API", "Kotlin, Spring Boot", "JWKS")
 
@@ -30,7 +31,8 @@ System_Boundary(platform, "Платформа аренды самокатов") 
 Rel(rider, app, "Снимает и отправляет фото")
 Rel(app, gateway, "upload-sessions, complete, статус, view-url", "HTTPS/JSON, JWT")
 Rel(app, photo_s3, "Оригинал: presigned PUT; превью: presigned GET", "HTTPS, S3 presigned URL")
-Rel(operator, gateway, "Поиск, просмотр с причиной, удержания", "HTTPS/JSON, JWT")
+Rel(operator, console, "Работает в консоли", "HTTPS")
+Rel(console, gateway, "Поиск, просмотр с причиной, удержания", "HTTPS/JSON, JWT")
 Rel(gateway, photo_api, "/api/v1/photos/~*~*, /admin/v1/photos/~*~*", "HTTPS/JSON")
 
 Rel(photo_api, user_api, "JWKS (кеш)", "HTTPS")

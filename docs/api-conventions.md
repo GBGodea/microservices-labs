@@ -1,6 +1,6 @@
 # Конвенции API и событий
 
-Общие правила для всех девяти сервисов: классы API, аутентификация и авторизация, заголовки, версионирование, форматы, ошибки, идемпотентность, конкурентный доступ, пагинация, лимиты, устойчивость межсервисных вызовов, трассировка, маршруты Gateway, MQTT и события Kafka. Конкретные эндпоинты, поля и коды ошибок описывает сервис-владелец в разделе «3. API» своего документа ([ссылки](#16-документы-сервисов)); при расхождении деталей эндпоинта приоритет у документа владельца, при расхождении общих правил — у этого документа.
+Общие правила для всех девяти сервисов: классы API, аутентификация и авторизация, заголовки, версионирование, форматы, ошибки, идемпотентность, конкурентный доступ, пагинация, лимиты, устойчивость межсервисных вызовов, трассировка, маршруты Gateway, MQTT и события Kafka. Сервис-владелец описывает операции, поля, ошибки и события в разделе «3. API» своего документа. Здесь приведены правила, применимые ко всем сервисам. [Контракты сервисов](#16-документы-сервисов)
 
 Контекст: [отчёт lab-01](lab-01.md) (§5.4 — контракты событий и надёжность доставки, §6 — нагрузка и отказы), [каталог сервисов](service-catalog.md), [хранение данных](data-storage.md).
 
@@ -94,14 +94,14 @@
 | Заголовок | Направление | Где | Правило |
 | --- | --- | --- | --- |
 | `Authorization: Bearer <JWT>` | запрос | public, admin | Обязателен, кроме `/api/v1/auth/otp`, `/api/v1/auth/token` и webhook |
-| `Idempotency-Key` | запрос | POST-команды public и admin; internal без естественного ключа | 8–64 символа `[A-Za-z0-9_-]`, рекомендуется UUID. Алгоритм — [раздел 7](#7-идемпотентность-команд) |
+| `Idempotency-Key` | запрос | POST-команды public и admin; internal без естественного ключа | 8–64 символа. Public и admin принимают `[A-Za-z0-9_-]`, internal также принимает `:` для ключей вида `{tripId}:quote`. Клиентам рекомендуется UUID. Алгоритм — [раздел 7](#7-идемпотентность-команд) |
 | `Idempotency-Replayed: true` | ответ | все идемпотентные команды | Ответ — повтор сохранённого результата |
 | `traceparent`, `tracestate` | запрос/ответ | все | W3C Trace Context, [раздел 12](#12-трассировка-и-корреляция) |
 | `X-Request-Id` | запрос/ответ | все | UUIDv7, генерирует Gateway (или вызывающий сервис), возвращается в ответе, пишется в логи |
 | `If-Match` | запрос | PATCH и переходы состояния версионируемых ресурсов | Без него → `428 PRECONDITION_REQUIRED`; устарел → `412 PRECONDITION_FAILED` ([раздел 8](#8-конкурентный-доступ-etag-и-if-match)) |
-| `ETag` | ответ | GET версионируемых и неизменяемых ресурсов | Сильный ETag: `"<row_version>"` или `"sha256:<checksum>"` |
+| `ETag` | ответ | GET версионируемых и неизменяемых ресурсов | Сильный ETag, формат задаёт владелец ресурса. Клиент передаёт тег целиком с кавычками |
 | `If-None-Match` | запрос | условный GET | Совпал → `304 Not Modified` |
-| `Location` | ответ | `201`, `202` | Ссылка на созданный ресурс или операцию (`/api/v1/trips/{tripId}/operations/{operationId}`) |
+| `Location` | ответ | `201`, `202` | Ссылка на ресурс, из которого клиент получает результат. Для команд Trip это операция в public API или карточка с операциями в admin API |
 | `Retry-After` | ответ | `429`, `503`, `409 IDEMPOTENCY_IN_PROGRESS`, `202` | Секунды; для `202` — рекомендуемый интервал опроса |
 | `RateLimit-Policy`, `RateLimit` | ответ | public | Политика и остаток лимита (IETF draft), [раздел 10](#10-лимиты-запросов-на-gateway) |
 | `Deprecation`, `Sunset`, `Link: <...>; rel="successor-version"` | ответ | устаревшие версии | [Раздел 4](#4-версионирование) |
@@ -136,7 +136,7 @@ Gateway удаляет из входящих запросов заголовки
 | admin | ≥ 3 месяцев | Одна операторская консоль, обновляется вместе с релизом |
 | internal | До перехода всех вызывающих, но не меньше 1 месяца | Обе версии обслуживаются одним развёртыванием; consumer-driven контрактные тесты (Pact) в CI владельца; проверка ломающих изменений OpenAPI (`oasdiff`) |
 
-- У каждого сервиса есть спецификация OpenAPI 3.1 в репозитории сервиса; линтер (Spectral) проверяет её на соответствие этому документу.
+- В проекте опубликован [HTTP-контракт Trip Service в OpenAPI 3.1](openapi/trip.yaml). При изменении Trip API обновляются спецификация, документ владельца и при необходимости таблица Gateway.
 - Версионирование событий описано в [15.2](#152-schema-registry-и-эволюция-схем).
 
 ## 5. Форматы данных
@@ -300,11 +300,13 @@ Gateway удаляет из входящих запросов заголовки
    - `5xx`, `503` и тайм-ауты не сохраняются: запись удаляется (`DELETE ... WHERE status = 'IN_PROGRESS'`), и клиент повторяет с **тем же** ключом.
 6. **Срок жизни** — 24 ч (`expires_at`). Очистка выполняется батчами по `ix_idempotency_expires`. После истечения тот же ключ считается новым запросом.
 
+Trip API сохраняет результат команды в одной транзакции с изменением поездки. Параллельный дубль ждёт исхода этой транзакции, а откат удаляет запись о команде. [Идемпотентность в Trip API](services/trip-service.md#321-post-apiv1trips--запрос-старта)
+
 Идемпотентность не заменяет бизнес-инварианты. Два разных ключа «начать поездку» не создадут две поездки: второй запрос получит `409 ACTIVE_TRIP_EXISTS` за счёт уникального ограничения `user_active_trip`.
 
 ## 8. Конкурентный доступ: ETag и If-Match
 
-- Версионируемые ресурсы (профиль, самокат, отчёт о повреждении, тариф и его версии, версия геозон, политика штрафа) отдают `ETag: "<row_version>"`.
+- Версионируемые ресурсы (профиль, самокат, отчёт о повреждении, тариф и его версии, версия геозон, политика штрафа) отдают сильный `ETag`. Пример тега версии — `"<row_version>"`; формат ресурса определяет его контракт.
 - `PATCH` (JSON Merge Patch, RFC 7396) и переходы состояния таких ресурсов (`/publish`, `/validate`, решения по обжалованию) требуют `If-Match`. Нет заголовка → `428 PRECONDITION_REQUIRED`; версия устарела → `412 PRECONDITION_FAILED`, текущий `ETag` возвращается в ответе.
 - Реализация — условное обновление:
 
@@ -634,7 +636,7 @@ Gateway отвечает за:
 | `LocationObserved` | [Telemetry](services/telemetry-service.md#3-api) | `measurementId` (UUIDv5 от `{scooterId}\|{bootId}\|{seq}`, не UUIDv7), `scooterId`, `bootId`, `seq`, `lat`, `lon`, `accuracyM`, `speedKmh`, `batteryPercent`, `lockState`, `measuredAt`, `receivedAt`, `qualityFlags[]: LOW_ACCURACY\|IMPLAUSIBLE_JUMP\|LATE` (`LATE` — только в режиме `KAFKA_ONLY`), `signature {alg, kid, value}`. Каноническая подписываемая строка (`TLM1`, точность координат и времени) — единственное определение в [telemetry-service.md §3.3.1](services/telemetry-service.md#331-каноническая-строка-и-подпись); потребители на него ссылаются и не пересказывают |
 | `TariffVersionPublished` | [Pricing](services/pricing-service.md#33-публикуемые-события) | `tariffId`, `cityId`, `version`, `effectiveFrom`, `currency`, `unlockFeeMinor`, `perMinuteMinor`, `roundingRule`, `displayName`; добавлено: `applicableModels\|null` (`null` — все модели, `[]` — тариф снят с продажи), `priority`, `minimumChargeMinor`, `maxTripChargeMinor`, `algorithmVersion`, `timeZone`. Топик compact по `tariffId`, будущая версия вытесняет текущую: полное состояние (текущая + следующая, у `next` тот же набор полей версии) — `GET /internal/v1/tariff-versions/current` |
 | `GeofenceVersionPublished` | [Geofence](services/geofence-service.md#33-публикуемые-события) | `cityId`, `versionId`, `version`, `effectiveFrom`, `checksum`, `zonesSummary[] {zoneId, type: OPERATING_AREA\|PARKING\|NO_PARKING\|NO_RIDE\|SLOW_ZONE, speedLimitKmh\|null}`; геометрия — `GET /internal/v1/geofence-versions/{versionId}` |
-| `TripEnded` | [Trip](services/trip-service.md#3-api) | `tripId`, `userId`, `scooterId`, `cityId`, `startedAt`, `endedAt`, `finishRequestedAt`, `durationSec`, `tariffSnapshot {quoteId, tariffId, tariffVersion, algorithmVersion, snapshotHash, signature, snapshot}`, `authorizationId`, `startCheckId`, `finishCheck {checkId\|null, decision: ALLOWED\|ALLOWED_WITH_VIOLATION\|FORBIDDEN\|NOT_CHECKED, reasonCode\|null, policyVersion\|null (int32, монотонна в пределах `cityId`), violationEvidenceId\|null}`, `parkingPhoto {photoId\|null, status: PENDING\|VALIDATED\|REJECTED\|MISSING, flags[], reason\|null}`, `endReason: USER_FINISH\|SUPPORT_FORCE_FINISH`. `cityId` — UUID. `FORBIDDEN` и `NOT_CHECKED` — только при `SUPPORT_FORCE_FINISH`; `NOT_CHECKED` (без геопроверки) — все поля `finishCheck`, кроме `decision`, равны `null`, автоматический штраф не назначается. `reasonCode` (словарь Geofence): `OK`, `BOUNDARY_TOLERANCE`, `OUTSIDE_OPERATING_AREA`, `NO_RIDE_ZONE`, `NO_PARKING_ZONE`, `PARKING_OUTSIDE_ZONE`, `MEASUREMENT_STALE`, `LOW_ACCURACY`, `CLOCK_SKEW`. `parkingPhoto.reason` — `PhotoRejected.reason` или `OWNERSHIP_MISMATCH`. Потребители терпят неизвестные значения enum |
+| `TripEnded` | [Trip](services/trip-service.md#33-публикуемые-события) · [JSON Schema](events/trip-ended.schema.json) | `tripId`, `userId`, `scooterId`, `cityId`, `startedAt`, `endedAt`, `finishRequestedAt`, `durationSec`, `tariffSnapshot {quoteId, tariffId, tariffVersion, algorithmVersion, snapshotHash, signature, snapshot}`, `authorizationId`, `startCheckId`, `finishCheck {checkId\|null, decision: ALLOWED\|ALLOWED_WITH_VIOLATION\|FORBIDDEN\|NOT_CHECKED, reasonCode\|null, policyVersion\|null (int32, монотонна в пределах `cityId`), violationEvidenceId\|null}`, `parkingPhoto {photoId\|null, status: PENDING\|VALIDATED\|REJECTED\|MISSING, flags[], reason\|null}`, `endReason: USER_FINISH\|SUPPORT_FORCE_FINISH`. `cityId` — UUID. `FORBIDDEN` и `NOT_CHECKED` — только при `SUPPORT_FORCE_FINISH`; `NOT_CHECKED` (без геопроверки) — все поля `finishCheck`, кроме `decision`, равны `null`, автоматический штраф не назначается. `reasonCode` (словарь Geofence): `OK`, `BOUNDARY_TOLERANCE`, `OUTSIDE_OPERATING_AREA`, `NO_RIDE_ZONE`, `NO_PARKING_ZONE`, `PARKING_OUTSIDE_ZONE`, `MEASUREMENT_STALE`, `LOW_ACCURACY`, `CLOCK_SKEW`. `parkingPhoto.reason` — `PhotoRejected.reason` или `OWNERSHIP_MISMATCH`. Потребители терпят неизвестные значения enum и старые записи без `tariffSnapshot.signature`, `finishCheck.reasonCode` и `parkingPhoto.reason` |
 | `PaymentStatusChanged` | [Billing](services/billing-service.md#3-api) | `paymentId`, `userId`, `tripId\|null`, `fineId\|null`, `kind: TRIP_CHARGE\|FINE\|DEBT_REPAYMENT\|REFUND`, `status: PENDING\|CAPTURED\|RETRYING\|DEBT\|PAID\|REFUNDED\|FAILED`, `amount`, `outstandingDebtMinor`, `changedAt`; добавлено: `paidAmount\|null`, `declineCode\|null`, `nextRetryAt\|null`, `debtVersion` (int64, монотонна в пределах `userId`, растёт в той же транзакции, что и изменение долга; User применяет `outstandingDebtMinor`, только если `debtVersion` больше сохранённой) |
 | `FineIssued` | [Billing](services/billing-service.md#3-api) | `fineId`, `userId`, `tripId`, `violationEvidenceId` (`\|null` только у `MANUAL` с `reviewId`), `finePolicyCode`, `finePolicyVersion`, `amount`, `reasonCode`, `photoIds[]`, `issuedAt`; добавлено: `appealDeadline`, `source: AUTO\|MANUAL` (расширяемый), `reviewId\|null` |
 | `FineStatusChanged` | [Billing](services/billing-service.md#3-api) | `fineId`, `userId`, `tripId`, `status: APPEALED\|UPHELD\|CANCELLED\|PAID`, `photoIds[]`, `changedAt`; добавлено: `appealId\|null` |
@@ -643,13 +645,15 @@ Gateway отвечает за:
 
 ## 16. Документы сервисов
 
+В HTTP-контрактах в §3 документов владельцев приведены вызывающие, аутентификация, параметры, форматы запросов и ответов, ошибки, а также правила повторов и конкурентных изменений. [Таблица Gateway](#13-маршруты-api-gateway) задаёт внешнюю маршрутизацию. Контракты обмена сообщениями включают участников, ключи, payload и гарантии доставки. [События Kafka](#15-события-kafka) · [MQTT](#14-mqtt)
+
 | Сервис | API (эндпоинты, события, MQTT) |
 | --- | --- |
 | User | [services/user-service.md#3-api](services/user-service.md#3-api) |
 | Fleet | [services/fleet-service.md#3-api](services/fleet-service.md#3-api) |
 | Telemetry | [services/telemetry-service.md#3-api](services/telemetry-service.md#3-api) |
 | Discovery | [services/discovery-service.md#3-api](services/discovery-service.md#3-api) |
-| Trip | [services/trip-service.md#3-api](services/trip-service.md#3-api) |
+| Trip | [HTTP OpenAPI 3.1](openapi/trip.yaml) · [Бизнес-правила, Kafka и исходящие вызовы](services/trip-service.md#3-api) |
 | Pricing | [services/pricing-service.md#3-api](services/pricing-service.md#3-api) |
 | Billing | [services/billing-service.md#3-api](services/billing-service.md#3-api) |
 | Geofence | [services/geofence-service.md#3-api](services/geofence-service.md#3-api) |
