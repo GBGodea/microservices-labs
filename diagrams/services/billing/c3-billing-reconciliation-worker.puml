@@ -6,7 +6,7 @@ LAYOUT_TOP_DOWN()
 
 ContainerDb(billing_db, "Billing DB", "PostgreSQL 17 (через PgBouncer)", "psp_webhook_inbox, payment_operation, payment_authorization, payment, ledger, psp_registry_line, outbox")
 System_Ext(psp, "CloudPayments (PSP)", "v2/payments/find по InvoiceId, void, удаление токенов, реестры")
-ContainerDb(billing_archive, "Billing Archive (бакет Archive Store)", "Yandex Object Storage (платформа), versioning + Object Lock (compliance)", "Parquet-архив, сырые webhook и реестры")
+SystemDb_Ext(billing_archive, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ; бакеты Archive Store (versioning + Object Lock COMPLIANCE): Parquet-архив, сырые webhook и реестры")
 Container(trip_api, "Trip API", "Kotlin, Spring Boot", "GET /internal/v1/trips/{tripId}: статус поездки, authorizationId")
 
 Container_Boundary(recon, "Billing Reconciliation Worker") {
