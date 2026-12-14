@@ -29,7 +29,6 @@ Rel(sms_backup, rider, "Доставляет OTP-код", "SMS")
 Rel(operator, idp, "Входит с MFA", "OIDC")
 Rel(platform, idp, "Проверяет JWT операторов", "JWKS")
 Rel(platform, s3, "Хранит фото и архивы, выдаёт presigned URL", "S3 API")
-Rel(rider, s3, "Загружает и смотрит фото по presigned URL от платформы", "HTTPS")
 
 SHOW_LEGEND()
 @enduml
