@@ -1,0 +1,119 @@
+@startuml c4-location-history-service
+title C4 — уровень 4: код компонента LocationHistoryService
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "LocationHistoryService · Telemetry API · проект Kotlin" {
+  class LocationHistoryService {
+    +getHistory(query: HistoryQuery, operator: OperatorPrincipal): HistoryPage
+    -checkCity(scooterId: UUID, operator: OperatorPrincipal): Unit
+  }
+
+  class HistoryQuery <<data class>> {
+    scooterId: UUID
+    from: Instant
+    to: Instant
+    reason: AccessReason
+    caseRef: String?
+    resolution: Resolution?  // null = по умолчанию
+    limit: Int  // 1..5000, по умолчанию 2000
+    cursor: HistoryCursor?
+  }
+
+  class OperatorPrincipal <<data class>> {
+    operatorId: String
+    roles: Set<OperatorRole>
+    cityIds: Set<UUID>
+  }
+
+  class HistoryWindowPolicy {
+    +resolve(query: HistoryQuery, now: Instant): Resolution
+  }
+
+  enum Resolution {
+    RAW  // raw, 30 дней
+    MINUTE  // 1m, 1 год
+  }
+
+  class HistoryCursor <<data class>> {
+    measuredAt: Instant
+    bootId: Long
+    seq: Long
+    requestHash: String  // scooterId, from, to, resolution
+  }
+
+  class HistoryPage <<data class>> {
+    accessId: UUID
+    resolution: Resolution
+    items: List<HistoryPoint>
+    nextCursor: HistoryCursor?
+  }
+
+  enum HistoryErrorCode {
+    VALIDATION_FAILED(400)
+    TIME_WINDOW_TOO_LARGE(400)
+    REASON_REQUIRED(400)
+    INVALID_CURSOR(400)
+    FORBIDDEN(403)
+    SCOOTER_NOT_FOUND(404)
+    RAW_DATA_EXPIRED(422)
+    HISTORY_EXPIRED(422)
+    DEPENDENCY_UNAVAILABLE(503)
+    httpStatus: Int
+  }
+}
+
+package "Соседние компоненты · Telemetry API" {
+  interface AccessAuditService {
+    +open(query: HistoryQuery, operator: OperatorPrincipal, isNextPage: Boolean): UUID
+    +complete(accessId: UUID, rowsReturned: Int): Unit
+    +fail(accessId: UUID): Unit
+  }
+
+  interface ScooterCityClient {
+    +cityOf(scooterId: UUID): UUID
+  }
+
+  interface MeasurementHistoryRepository {
+    +findRaw(scooterId: UUID, from: Instant, to: Instant, after: HistoryCursor?, limit: Int): List<HistoryPoint>
+    +findMinute(scooterId: UUID, from: Instant, to: Instant, after: HistoryCursor?, limit: Int): List<HistoryPoint>
+  }
+}
+
+LocationHistoryService ..> HistoryQuery : принимает
+LocationHistoryService ..> OperatorPrincipal : роли и cityIds из JWT
+LocationHistoryService --> HistoryWindowPolicy : 1. окно и разрешение
+HistoryWindowPolicy ..> Resolution : выбирает
+LocationHistoryService --> ScooterCityClient : 3. город, кроме ADMIN
+LocationHistoryService --> AccessAuditService : 2. аудит до города и чтения
+LocationHistoryService --> MeasurementHistoryRepository : 4. точки с реплики
+LocationHistoryService ..> HistoryPage : возвращает
+HistoryPage --> HistoryCursor
+LocationHistoryService ..> HistoryErrorCode : бросает HistoryRejected(code)
+
+note right of HistoryWindowPolicy
+  from < to, to ≤ now, иначе VALIDATION_FAILED;
+  to − from > 24 ч → TIME_WINDOW_TOO_LARGE;
+  LEGAL_REQUEST без caseRef → REASON_REQUIRED;
+  курсор с чужим requestHash → INVALID_CURSOR.
+  null → RAW, для окна старше 30 дней → MINUTE;
+  явный RAW старше 30 дней → RAW_DATA_EXPIRED;
+  старше 1 года → HISTORY_EXPIRED.
+end note
+
+note right of AccessAuditService
+  Fail-closed: open — отдельная транзакция на primary,
+  INSERT location_access_audit с outcome = PENDING.
+  Не записалось → DEPENDENCY_UNAVAILABLE, данные не читаются.
+  Каждая страница — своя запись (is_next_page).
+  Итог: complete → SERVED и rows_returned;
+  отказ по городу или ошибка чтения → fail → FAILED.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование.
+  Пакет «Соседние компоненты» — компоненты C3 Telemetry API,
+  показаны только используемые методы.
+endlegend
+@enduml

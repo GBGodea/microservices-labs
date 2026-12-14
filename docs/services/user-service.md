@@ -4,11 +4,21 @@
 
 | | |
 |---|---|
-| Отвечает за | вход по телефону с OTP через SMS-шлюз; выпуск и ротацию токенов (JWT доступа, refresh-сессии); JWKS для Gateway и сервисов; профиль и согласия; статус доступа пользователя и синхронную проверку права на старт аренды (`rental-eligibility`); административные блокировки; удаление и обезличивание аккаунта (152-ФЗ) |
+| Отвечает за | вход по телефону с OTP по SMS (провайдеры МТС Exolve и SMS.ru, [ADR-004](../adr/ADR-004-external-providers.md)); выпуск и ротацию токенов (JWT доступа, refresh-сессии); JWKS для Gateway и сервисов; профиль и согласия; статус доступа пользователя и синхронную проверку права на старт аренды (`rental-eligibility`); административные блокировки; удаление и обезличивание аккаунта (152-ФЗ) |
 | Не делает | не хранит финансовую истину (долг и штрафы — локальная проекция событий Billing); не запрещает завершение текущей поездки; не выдаёт JWT операторов (их выпускает корпоративный IdP, см. [§3.2.1](#321-аутентификация-и-модель-токенов)); не проверяет документы (KYC) |
 | Ссылки | [каталог сервисов](../service-catalog.md#1-user-service), [конвенции API](../api-conventions.md), [хранение данных](../data-storage.md), [старт поездки в lab-01](../lab-01.md#52-старт-и-разблокировка), [контракты событий](../lab-01.md#54-контракты-событий-и-надёжность-доставки) |
 
 Все объёмы и нагрузки ниже — **оценка** по единым допущениям A1–A6 (5 млн пользователей, DAU ≈ 1 млн, 1 млн поездок/сутки, пиковый час ≈ 10 % суток).
+
+## Сильные стороны сервиса
+
+| Сильная сторона | Чем обеспечена |
+|---|---|
+| Вошедшие пользователи не зависят от User Service | JWT проверяются локально по JWKS в Gateway и сервисах; при отказе User DB выданные токены работают, текущие поездки завершаются ([§5](#5-масштабирование-и-отказы)) |
+| Вход переживает отказ SMS-провайдера | Два провайдера с отдельными circuit breaker; резервный постоянно получает 1–5 % трафика, поэтому переключение проверено, а не теоретично |
+| Всплеск входов не задерживает старты | `rental-eligibility` и auth работают в раздельных пулах потоков |
+| ПДн защищены и удаляются по 152-ФЗ | Колоночное шифрование `user_pii` (AES-256-GCM, envelope), поиск по HMAC телефона без расшифровки, обезличивание одной транзакцией; через 21 день ПДн не остаются и в бэкапах ([§4.3](#43-хранение-персональных-данных)) |
+| Минимум инфраструктуры | Одна PostgreSQL без Redis: лимиты OTP и блокировки входа считаются по индексам при ≈ 10 запросах OTP/с в пике |
 
 ## 1. Контейнеры сервиса
 
@@ -27,7 +37,7 @@
 - **Только User DB, без Redis.** Счётчики лимитов OTP и блокировки входа считаются по индексам `otp_challenge` и `auth_lock` (≈ 10 запросов OTP/с в пике — нагрузка ничтожная для PostgreSQL). Отдельное in-memory хранилище добавило бы компонент с собственной отказоустойчивостью ради нагрузки, которую выдерживает основная БД.
 - **Секреты и ключи (Vault / KMS)** — платформенный компонент: приватные ключи подписи JWT, ключ шифрования ключей данных ПДн (KEK), pepper для HMAC телефона/IP/устройства, ключ MAC refresh-токенов. Сервис кеширует их в памяти, поэтому кратковременная недоступность Vault не останавливает вход.
 - **События публикует Outbox CDC** (Debezium читает WAL `outbox_event`), relay в сервисе нет.
-- **SMS-шлюз** — единственная синхронная внешняя зависимость (только для `POST /api/v1/auth/otp`).
+- **SMS-провайдеры** — единственная синхронная внешняя зависимость (только для `POST /api/v1/auth/otp`). Основной — МТС Exolve, резервный — SMS.ru; заявки на имена отправителя и шаблоны подаются у обоих параллельно ([§3.2.2.1](#3221-провайдер-мтс-exolve-резерв-smsru-возможности-и-ограничения), [ADR-004](../adr/ADR-004-external-providers.md)). Статусы доставки (DLR) приходят webhook-ом через Gateway ([§3.2.12](#3212-post-webhooksv1sms-dlrproviderpathsecret--статусы-доставки-sms-добавлен)).
 
 ## 2. Компоненты (C3)
 
@@ -39,20 +49,26 @@
 
 | Компонент | Ответственность | Ключевые зависимости |
 |---|---|---|
-| AuthController | `POST /api/v1/auth/otp`, `/token`, `/logout`; нормализация телефона (E.164), заголовок `X-Device-Id` | AuthRateLimiter, OtpService, TokenService |
+| AuthController | `POST /api/v1/auth/otp`, `/token`, `/logout`; `POST /webhooks/v1/sms-dlr/**` (статусы доставки SMS); нормализация телефона (E.164), заголовок `X-Device-Id` | AuthRateLimiter, OtpService, TokenService |
 | ProfileController | `GET/PATCH/DELETE /api/v1/users/me`, `POST /api/v1/users/me/consents`; If-Match/ETag | ProfileAndConsentService |
 | AdminUserController | `/admin/v1/users/**`: карточка, поиск по телефону, блокировки, отзыв сессий; RBAC по ролям JWT оператора, аудит доступа к ПДн | ProfileAndConsentService, AccessPolicy |
 | EligibilityAndJwksController | `GET /internal/v1/users/{userId}/rental-eligibility` (mTLS, allowlist `trip-saga-worker`), `GET /.well-known/jwks.json` | AccessPolicy, SigningKeyProvider |
 | AuthRateLimiter | лимиты OTP по телефону, устройству, IP и глобальный бюджет SMS; проверка `auth_lock`; локальный token bucket по IP перед обращением к БД | Repositories |
-| OtpService | выпуск кода (6 цифр, TTL 5 мин), хранение только `HMAC-SHA256`, проверка в постоянное время, атомарный счётчик попыток | SmsGatewayClient, PiiCrypto, Repositories |
+| OtpService | выпуск кода (6 цифр, TTL 5 мин), хранение только `HMAC-SHA256`, проверка в постоянное время, атомарный счётчик попыток; приём статусов доставки SMS (§3.2.12) | SmsGatewayClient, PiiCrypto, Repositories |
 | TokenService | создание сессии, ротация refresh-токена с окном повтора, обнаружение повторного использования, отзыв; сборка JWT | SigningKeyProvider, Repositories |
 | SigningKeyProvider | набор ключей ES256 (`NEXT/ACTIVE/RETIRED`) из `jwt_signing_key`, приватные части из Vault; обновление каждые 60 с; подпись JWT; содержимое JWKS | Vault, Repositories |
 | ProfileAndConsentService | профиль (JSON Merge Patch), согласия (append-only), заявка на удаление, расчёт «профиль завершён» | PiiCrypto, AccessPolicy, Repositories |
 | AccessPolicy | доменная политика: статус доступа и причины из полного состояния, `accessVersion`, ответ eligibility; общая библиотека с User Worker | Repositories, OutboxWriter |
 | PiiCrypto | AES-256-GCM для колонок ПДн (envelope encryption, DEK обёрнут KMS), HMAC-SHA256 телефона/IP/устройства | Vault/KMS |
-| SmsGatewayClient | вызов SMS-шлюза: тайм-аут 2 с, circuit breaker (50 % ошибок на окне 50 вызовов, open 30 с), bulkhead 20 одновременных вызовов, `messageId = challengeId` | SMS-шлюз |
+| SmsGatewayClient | интерфейс `SmsProvider` с адаптерами МТС Exolve (основной) и SMS.ru (резервный); у каждого свои тайм-аут 2 с, circuit breaker (50 % ошибок на окне 50 вызовов, open 30 с) и bulkhead 20 одновременных вызовов; маршрутизация и failover (§3.2.2); `provider_message_id` из ответа сохраняется в `otp_challenge` | МТС Exolve, SMS.ru |
 | Repositories | доступ к `user_account`, `user_pii`, `user_session`, `otp_challenge`, `user_access`, `user_block`, `user_consent`, `idempotency_record` | User DB |
 | OutboxWriter | `UserAccessChanged` в `outbox_event` в той же транзакции, что и изменение `user_access` | User DB |
+
+#### 2.1.1 C4: код компонента TokenService
+
+Диаграмма раскрывает компонент TokenService внутри User API. Имена классов описывают проект Kotlin. Здесь живёт главный инвариант сессий: refresh-токен одного поколения обменивается ровно один раз, а повторное использование старого токена отзывает сессию. `RefreshTokenCodec` проверяет `tag` до обращения к БД, поэтому подделка не может отозвать чужую сессию. Затем в одной транзакции `SessionRepository` блокирует строку `user_session` (`FOR UPDATE`), `RefreshRotationPolicy` выбирает исход (`Rotate` с окном повтора 30 с, `ReuseDetected` или `Rejected`), а ротация или отзыв фиксируются той же транзакцией; в БД хранится только `SHA-256` токенов. JWT собирает `AccessTokenIssuer` и подписывает SigningKeyProvider ключом `ACTIVE`. [Исходник PlantUML](../../diagrams/services/user/c4-token-service.puml) · [Модель токенов](#321-аутентификация-и-модель-токенов)
+
+![C4. Классы TokenService](../../diagrams/rendered/services/user/c4-token-service.svg)
 
 ### 2.2 User Worker
 
@@ -71,12 +87,18 @@
 | RestrictionScheduler | раз в минуту: штрафы с истёкшим льготным сроком, блокировки с истёкшим `expires_at` (`FOR UPDATE SKIP LOCKED`) → пересчёт доступа | Repositories, AccessRecalculator |
 | AccountDeletionProcessor | очередь `account_deletion_request` (`SKIP LOCKED`): ожидание `not_before`, удержание при долге/открытых штрафах, запуск обезличивания | Repositories, PiiAnonymizer |
 | PiiAnonymizer | в одной транзакции: удаление `user_pii`, сессий, OTP; статус `DELETED`; событие `UserAccessChanged(DELETED)` | Repositories, AccessRecalculator |
-| ExpiredDataCleaner | батчевое удаление (по 5 000 строк) просроченных OTP, сессий, `auth_lock`, `inbox_message` > 14 дней, `idempotency_record` | Repositories |
+| ExpiredDataCleaner | батчевое удаление (по 5 000 строк) просроченных OTP, счётчиков `sms_monthly_usage` старше прошлого месяца, сессий, `auth_lock`, `inbox_message` > 14 дней, `idempotency_record` | Repositories |
 | SigningKeyRotator | раз в 30 дней: новый ключ ES256 в Vault и строка `NEXT`; через 24 ч `NEXT → ACTIVE`, прежний `ACTIVE → RETIRED`; одиночный исполнитель через `pg_try_advisory_lock` | Vault, Repositories |
 | Repositories | `user_financial_state`, `user_fine_projection`, `user_access`, `user_block`, `account_deletion_request`, `user_session`, `jwt_signing_key` | User DB |
 | OutboxWriter | `UserAccessChanged` в `outbox_event` | User DB |
 
 Все планировщики работают на каждом поде без лидера: строки разбираются через `FOR UPDATE SKIP LOCKED`, поэтому параллельная обработка безопасна. Исключение — ротация ключей (одна операция на кластер, advisory lock).
+
+#### 2.2.1 C4: код компонента AccessRecalculator
+
+Диаграмма раскрывает компонент AccessRecalculator внутри User Worker. Имена классов описывают проект Kotlin. Компонент держит инвариант «статус доступа соответствует полному текущему состоянию пользователя, а `access_version` растёт вместе с каждым опубликованным изменением». Он вызывается внутри транзакции обработчика события или планировщика: сначала `UserAccessRepository` блокирует строку `user_access` (`FOR UPDATE`), затем `AccessInputsReader` читает долг, штрафы, блокировки и статус аккаунта, и общая с User API `AccessPolicy` вычисляет статус и причины. Так результат не зависит от порядка событий из двух топиков, а единый порядок блокировок исключает взаимные блокировки с User API. При изменении видимой части статуса `access_version + 1`, `UPDATE user_access` и `UserAccessChanged` через OutboxWriter фиксируются в той же транзакции. [Исходник PlantUML](../../diagrams/services/user/c4-access-recalculator.puml) · [Транзакция обработки](#34-потребляемые-события)
+
+![C4. Классы AccessRecalculator](../../diagrams/rendered/services/user/c4-access-recalculator.svg)
 
 ## 3. API
 
@@ -100,6 +122,7 @@
 | POST | `/admin/v1/users/{userId}/blocks` | admin | консоль оператора | `SUPPORT`, `ADMIN` | `Idempotency-Key` |
 | DELETE | `/admin/v1/users/{userId}/blocks/{blockId}` | admin | консоль оператора | `SUPPORT`, `ADMIN`; параметр `?reason=` обязателен | естественная (повтор → 204) |
 | POST | `/admin/v1/users/{userId}/sessions/revocations` *(добавлен)* | admin | консоль оператора | `SUPPORT`, `ADMIN` | `Idempotency-Key` |
+| POST | `/webhooks/v1/sms-dlr/{provider}/{pathSecret}` *(добавлен)* | webhook | МТС Exolve, SMS.ru через Gateway | IP allowlist провайдера на Gateway + секретный сегмент пути | естественная: монотонное обновление статуса по `(provider, provider_message_id)` |
 
 ### 3.2 Детальное описание
 
@@ -143,9 +166,15 @@
 **Обработка:**
 
 1. Нормализация номера, `phone_hash = HMAC-SHA256(pepper_v, E.164)`.
-2. Если circuit breaker SMS-шлюза открыт — сразу `503`, лимиты не расходуются.
-3. Транзакция: `pg_advisory_xact_lock(<первые 8 байт phone_hash>)` сериализует запросы по одному номеру; проверка `auth_lock`; проверка лимитов (таблица ниже) по индексам `otp_challenge`; вставка `otp_challenge` (`status = SENT`, `code_hmac = HMAC-SHA256(otpKey, challengeId|code)`, `attempts = 0`, `expires_at = now() + 5 min`); запись `idempotency_record`.
-4. После коммита — вызов SMS-шлюза с `messageId = challengeId` (шлюз дедуплицирует повтор). Тайм-аут 2 с → всё равно `202` (SMS может дойти; через 60 с можно запросить повтор). Быстрый отказ шлюза → `otp_challenge.status = FAILED`, ответ `503`.
+2. Если circuit breaker открыт у обоих SMS-провайдеров — сразу `503`, лимиты не расходуются.
+3. Транзакция: `pg_advisory_xact_lock(<первые 8 байт phone_hash>)` сериализует запросы по одному номеру; проверка `auth_lock`; проверка лимитов (таблица ниже) по индексам `otp_challenge`; вставка `otp_challenge` (`status = SENT`, `code_hmac = HMAC-SHA256(otpKey, challengeId|code)`, `attempts = 0`, `expires_at = now() + 5 min`, `provider` — выбранный провайдер); `sms_monthly_usage.sent_count + 1` за текущий месяц; запись `idempotency_record`.
+4. После коммита — отправка через SmsGatewayClient. Выбор провайдера: основной — МТС Exolve. SMS.ru постоянно получает 1–5 % трафика, чтобы резерв оставался проверенным, и весь трафик, пока у Exolve открыт circuit breaker. Повторный запрос кода на тот же номер (после `resendAfterSec`) уходит через другого провайдера, если по предыдущему challenge нет DLR `DELIVERED`. Ключа идемпотентности ни у одного провайдера нет (у Exolve `message_id` выдаёт сервер), поэтому дедупликация на стороне провайдера не предполагается. Код фиксирован на challenge и до отправки живёт только в памяти запроса.
+   - Быстрый явный отказ провайдера (сообщение не принято) → одна попытка через другого провайдера с тем же кодом.
+   - Тайм-аут 2 с → исход неизвестен (у Exolve внутренний тайм-аут 5 с и ответ 504 — норма): вслепую не повторяем, отвечаем `202`, исход покажет DLR; через `resendAfterSec` можно запросить новый код.
+   - Принято → `otp_challenge.provider` (меняется, если был failover), `provider_message_id`, `sent_at`, `delivery_status = ACCEPTED`.
+   - Оба провайдера отказали быстро → `otp_challenge.status = FAILED`, ответ `503`.
+
+   Текст — один фиксированный авторизационный шаблон, согласованный у каждого оператора и провайдера: текст не по шаблону тарифицируется как реклама. SMS.ru получает `ttl = 5` (мин, равен TTL challenge) и IP пользователя в параметре `ip` для своего антифрода: один публичный адрес из `X-Forwarded-For` без порта; если такого нет, параметр не передаётся, потому что неверный или приватный адрес SMS.ru отклоняет ошибкой 507. У Exolve параметра TTL нет, поэтому просроченный код отсекает только `expires_at` challenge на сервере.
 
 | Лимит | Значение (условно, конфигурация) | Источник |
 |---|---|---|
@@ -154,6 +183,7 @@
 | устройство | 10 / час | `ix_otp_device` |
 | IP | 30 / час (+ локальный token bucket пода 2 запроса/с) | `ix_otp_ip` |
 | глобальный бюджет SMS | 300 SMS/мин на кластер (делится между подами) — защита от SMS-pumping | счётчик в памяти пода + алерт |
+| телефон: месяц (мягкий) | 5 SMS в календарный месяц: с 6-й SMS провайдеры тарифицируют абонента дороже (у Exolve для МТС 7,32 → 28,06 ₽). Сверх лимита вход не блокируется, но `resendAfterSec` = 300 с, метрика `otp_sms_per_subscriber_month` и алерт антифрода | `sms_monthly_usage` |
 | неверные коды | ≥ 10 неверных вводов на номер за час → `auth_lock` на 1 ч | `ix_otp_phone` (сумма `attempts`) |
 
 **Ошибки:**
@@ -166,10 +196,30 @@
 | 422 | `IDEMPOTENCY_KEY_REUSED` | тот же ключ с другим телом |
 | 429 | `OTP_RATE_LIMITED` | превышен лимит; расширение `limitScope`: `PHONE`, `DEVICE`, `IP`, `GLOBAL`; `Retry-After` |
 | 429 | `OTP_LOCKED` | номер заблокирован после неверных вводов; `Retry-After` |
-| 503 | `DEPENDENCY_UNAVAILABLE` | SMS-шлюз недоступен (CB open или отказ) либо недоступна БД; `Retry-After: 30` |
+| 503 | `DEPENDENCY_UNAVAILABLE` | Оба SMS-провайдера недоступны (CB open или быстрый отказ) либо недоступна БД; `Retry-After: 30` |
 
 **Повторы и конкурентность:** повтор с тем же `Idempotency-Key` (scope `auth-otp:<phone_hash>`, хранение 24 ч) возвращает тот же ответ без новой SMS. Параллельные запросы на один номер сериализуются advisory lock. Новый запрос после `resendAfterSec` создаёт новый challenge; прежний действует до своего `expiresAt`.
-**SLO:** p99 ≤ 1 с (основная доля — SMS-шлюз). Тайм-аут клиента — 5 с.
+**SLO:** p99 ≤ 1 с (основная доля — вызов SMS-провайдера). Тайм-аут клиента — 5 с; худший случай — быстрый отказ основного провайдера и до 2 с ожидания резервного.
+
+##### 3.2.2.1 Провайдер МТС Exolve (резерв SMS.ru): возможности и ограничения
+
+Факты проверены по сайтам и документации провайдеров 2026-12-12, выбор и сравнение — в [ADR-004](../adr/ADR-004-external-providers.md). Цены — с НДС, за SMS с кодом.
+
+| Возможность / ограничение | МТС Exolve (основной) | SMS.ru (резервный) | Как учтено в сервисе |
+|---|---|---|---|
+| Цена кода, до 5 SMS на абонента за период | МТС и МегаФон 7,32 ₽, Т2 10,98 ₽, Билайн 1-я SMS 10,00 ₽; у МТС с 6-й по 20-ю — 28,06 ₽ | МТС и МегаФон 8,40 ₽; у МТС с 6-й по 20-ю — 40,60 ₽ | Мягкий месячный лимит 5 SMS на номер и метрика (§3.2.2, `sms_monthly_usage`). Бюджет (оценка): ≈ 8,9 ₽ на уникального получателя у Exolve, при 2 млн получателей ≈ 18–20 млн ₽/мес |
+| Имя отправителя и шаблон | Абонплата за имя у МТС 3 000 ₽/мес, за шаблон 2 000 ₽/мес (у других операторов меньше); текст вне шаблона — по другому тарифу | У МТС те же 3 000 ₽ за имя и 2 000 ₽ за шаблон; текст не по шаблону тарифицируется как реклама (8,70 ₽) | Один фиксированный авторизационный шаблон на оператора и провайдера. Совместимость шаблона с Android SMS Retriever в документации не подтверждена и проверяется при регистрации |
+| Срок регистрации | Имя — 10–25 рабочих дней, шаблон — до 25 рабочих дней | Имя — 1–7 рабочих дней | Заявки у обоих провайдеров и четырёх операторов подаются до начала разработки; первым в прод может выйти SMS.ru |
+| Идемпотентность и TTL сообщения | Клиентского ключа идемпотентности и параметра TTL в `SendSMS` нет; `message_id` выдаёт сервер | Ключа идемпотентности в документации нет; `ttl` 1–1440 мин (недоставленное по `ttl` не компенсируется) | Дедупликация провайдером не предполагается; повтор вслепую не делается; срок действия кода держит `expires_at` challenge; SMS.ru получает `ttl = 5` |
+| Тайм-аут API | Внутренний тайм-аут 5 с → 504 | Не опубликован | Наш тайм-аут 2 с; неизвестный исход — норма, итог по DLR |
+| Статусы доставки | Webhook событий (`QUEUED`, `TRANSMITTED`, `DELIVERED`, `FAILED`, `RETRIES_EXCEEDED`, `PROHIBITED`), опрос `GetList`; подпись и повторы webhook не описаны | Callback только по https; формат тела и повторы не раскрыты | `POST /webhooks/v1/sms-dlr/{provider}/{pathSecret}` с IP allowlist и секретным сегментом пути, идемпотентно по `provider_message_id` (§3.2.12); метрики доставки по операторам |
+| Производительность | Публичных лимитов нет (сторонний каталог: до 150 SMS/с) | До 100 номеров в запросе, дневной лимит получателей (`my/limit`), RPS не опубликован | Наш пик ≈ 5 SMS/с (глобальный бюджет 300 SMS/мин); у SMS.ru дневной лимит поднять до ≈ 0,3 млн получателей в сутки |
+| Антифрод провайдера | Проверка номера (`GetActivityScore`), Number Lookup | Параметр `ip`: блокировки по IP, TOR, хостингу, стране, повтору кодов | Пробрасываем публичный IP пользователя в SMS.ru (§3.2.2, шаг 4); основной антифрод — наши лимиты |
+| Доступность | На сайте заявлены 99,9 % и SLA; числовых условий SLA и периода измерения нет | SLA не найден | Второй провайдер с отдельным circuit breaker, постоянная доля трафика 1–5 % |
+| 152-ФЗ | Заявлена российская инфраструктура | Расположение ЦОД не найдено | Договор поручения обработки ПДн с обоими; у SMS.ru письменно запросить расположение ЦОД; передача номера и IP — в реестре обработки ПДн |
+| Альтернативные каналы | Telegram Verify (1,53 ₽ за доставленное) | Авторизация звонком пользователя (сейчас бесплатно, далее 1 ₽ за успешную) | Не закладываются как гарантированные; вариант развития вместе с push и подтверждением в приложении |
+
+С 01.08.2025 абонент может запретить массовые рассылки, и операторы под этот запрет подводят и коды. Провайдер не отличает такой отказ от недоставки. Поэтому в приложении есть сценарий «код не пришёл»: повторный запрос уходит через другого провайдера (шаг 4), а в будущем — через альтернативный канал.
 
 #### 3.2.3 `POST /api/v1/auth/token` — выдать или обновить токены
 
@@ -480,6 +530,25 @@
   - Роли: `SUPPORT`, `ADMIN`; `Idempotency-Key`; тело `{reasonCode: COMPROMISED | USER_REQUEST | OTHER, comment}`.
   - Ответ `200 {revokedSessions: 3}`. Ошибки: `404 USER_NOT_FOUND`.
 
+#### 3.2.12 `POST /webhooks/v1/sms-dlr/{provider}/{pathSecret}` — статусы доставки SMS *(добавлен)*
+
+**Назначение:** принять от SMS-провайдера статус доставки кода (DLR). Он нужен для метрик доставки по операторам, для выбора провайдера при повторном запросе кода (§3.2.2, шаг 4) и для разбора жалоб «код не пришёл». На вход статус не влияет: код проверяется только по `otp_challenge`.
+**Вызывает:** МТС Exolve (webhook событий SMS) и SMS.ru (callback) через Gateway по отдельному маршруту без JWT. **Защита:** подписи callback ни у одного провайдера в открытой документации нет, поэтому применяются IP allowlist провайдера на Gateway, `https` и секретный сегмент пути `pathSecret` (256 бит, отдельный для каждого провайдера, хранится в Vault, маскируется в логах Gateway и сервиса, ротация — с двумя активными значениями). `provider` — `exolve` или `smsru`.
+
+**Тело** — формат провайдера. У Exolve из события берутся `message_id` и `status` (`QUEUED`, `TRANSMITTED`, `DELIVERED`, `FAILED`, `RETRIES_EXCEEDED`, `PROHIBITED`). Формат callback SMS.ru в документации не раскрыт и разбирается адаптером после проверки на боевом аккаунте.
+
+**Обработка:** `UPDATE otp_challenge SET delivery_status = $status, delivery_updated_at = now() WHERE provider = $provider AND provider_message_id = $messageId AND <статус монотонно растёт>`. Повтор того же статуса обновляет 0 строк; неизвестный `message_id` (challenge уже удалён очисткой или отправка завершилась тайм-аутом без ответа) — метрика без ошибки. Обработка синхронная и укладывается в одну короткую запись (≈ 5 событий/с в пике).
+
+**Ответ:** `200 OK` с пустым телом — и для нового статуса, и для дубля, и для неизвестного `message_id`: иначе провайдер будет повторять доставку.
+
+| HTTP | code | Условие |
+|---|---|---|
+| 400 | `MALFORMED_PAYLOAD` | Тело не разбирается |
+| 404 | `NOT_FOUND` | Неизвестный `provider` или неверный `pathSecret` (не раскрываем, что путь существует) |
+| 503 | `DEPENDENCY_UNAVAILABLE` | User DB недоступна — провайдер повторит доставку, если повторяет (у Exolve повторы не описаны) |
+
+**SLO:** p99 ≤ 100 мс. Пропуск DLR не ломает вход: без статуса повторный код просто уходит через другого провайдера.
+
 ### 3.3 Публикуемые события
 
 | Топик | Ключ | Событие | Производитель (outbox) | Потребители |
@@ -700,13 +769,28 @@ CREATE TABLE otp_challenge (
   expires_at   timestamptz NOT NULL,
   verified_at  timestamptz,
   session_id   uuid,                                           -- сессия, выданная по коду (повтор ≤ 30 с)
+  provider     text        NOT NULL CHECK (provider IN ('exolve','smsru')),  -- через кого отправлен код
+  provider_message_id text,                                    -- id сообщения у провайдера; NULL, если ответа не было (тайм-аут)
+  delivery_status text     CHECK (delivery_status IN ('ACCEPTED','QUEUED','TRANSMITTED','DELIVERED','FAILED','REJECTED')),  -- из ответа и DLR, нормализовано адаптером
+  sent_at      timestamptz,                                    -- провайдер принял сообщение
+  delivery_updated_at timestamptz,
   CHECK (expires_at > created_at),
   CHECK ((status = 'VERIFIED') = (verified_at IS NOT NULL))
 );
-CREATE INDEX ix_otp_phone   ON otp_challenge (phone_hash, created_at DESC) INCLUDE (attempts);
+CREATE INDEX ix_otp_phone   ON otp_challenge (phone_hash, created_at DESC) INCLUDE (attempts, provider, delivery_status);
+CREATE UNIQUE INDEX ux_otp_provider_msg ON otp_challenge (provider, provider_message_id) WHERE provider_message_id IS NOT NULL;
 CREATE INDEX ix_otp_device  ON otp_challenge (device_hash, created_at) WHERE device_hash IS NOT NULL;
 CREATE INDEX ix_otp_ip      ON otp_challenge (ip_hash, created_at);
 CREATE INDEX ix_otp_expires ON otp_challenge (expires_at);
+
+-- Счётчик SMS на номер за календарный месяц: провайдеры тарифицируют абонента по числу SMS за период (§3.2.2.1),
+-- а otp_challenge хранится только 1–2 суток
+CREATE TABLE sms_monthly_usage (
+  phone_hash   bytea    NOT NULL,
+  month        date     NOT NULL CHECK (extract(day FROM month) = 1),
+  sent_count   int      NOT NULL DEFAULT 0 CHECK (sent_count >= 0),
+  PRIMARY KEY (phone_hash, month)
+);
 
 CREATE TABLE auth_lock (
   subject_type text        NOT NULL CHECK (subject_type IN ('PHONE','DEVICE','IP')),
@@ -805,7 +889,9 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
 | `ix_fine_restrict_due` | RestrictionScheduler: `WHERE status IN ('ISSUED','UPHELD') AND NOT restriction_applied AND restrict_after <= now() ORDER BY restrict_after LIMIT 500 FOR UPDATE SKIP LOCKED` |
 | `ix_consent_latest` | текущее состояние согласий (index-only scan): `SELECT DISTINCT ON (consent_type) consent_type, document_version, granted FROM user_consent WHERE user_id = $1 ORDER BY consent_type, created_at DESC` |
 | PK `otp_challenge` | проверка кода `... WHERE challenge_id = $1 FOR UPDATE` |
-| `ix_otp_phone` | лимиты по номеру: `count(*)` за 60 с / час / сутки и `sum(attempts)` за час (`INCLUDE (attempts)` — index-only) |
+| `ix_otp_phone` | лимиты по номеру: `count(*)` за 60 с / час / сутки и `sum(attempts)` за час (`INCLUDE (attempts)` — index-only); провайдер и статус доставки предыдущего challenge для выбора провайдера при повторе |
+| `ux_otp_provider_msg` | приём DLR: `UPDATE otp_challenge ... WHERE provider = $1 AND provider_message_id = $2` (§3.2.12) |
+| PK `sms_monthly_usage` | мягкий месячный лимит: `INSERT ... ON CONFLICT (phone_hash, month) DO UPDATE SET sent_count = sent_count + 1 RETURNING sent_count` в транзакции выпуска кода |
 | `ix_otp_device`, `ix_otp_ip` | лимиты по устройству и IP за час |
 | `ix_otp_expires` | очистка: `DELETE ... WHERE expires_at < now() - interval '24 hours'` батчами |
 | PK `auth_lock` | проверка блокировки входа по номеру/устройству/IP |
@@ -824,9 +910,10 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
   - AAD = `user_id|<колонка>`: шифротекст нельзя незаметно перенести в чужую строку.
 - **Поиск по телефону без расшифровки:** `phone_hash = HMAC-SHA256(pepper, E.164)`. Простой SHA-256 не годится: пространство номеров мало, и его перебирают за минуты.
   - Смена pepper: фоновый перерасчёт с `phone_hash_key_version`; на время перерасчёта поиск идёт по обеим версиям.
+- **Передача SMS-провайдерам.** МТС Exolve и SMS.ru получают номер телефона и текст с кодом, SMS.ru — ещё IP пользователя для антифрода. Это поручение обработки ПДн: с обоими заключается договор поручения, передача отражена в реестре обработки. У Exolve заявлена российская инфраструктура, у SMS.ru расположение ЦОД в открытых источниках не найдено и запрашивается письменно до запуска ([ADR-004](../adr/ADR-004-external-providers.md)).
 - **Права доступа:** к `user_pii` есть доступ только у ролей БД `user_api` и `user_worker`. Логическая репликация для аналитики `user_pii` не включает. В логах и аудите — только хеши и `phone_last4`.
 - **Обезличивание** (PiiAnonymizer, одна транзакция):
-  - удаляются `user_pii` (номер освобождается для новой регистрации), `user_session`, `otp_challenge` по `phone_hash`, `auth_lock`;
+  - удаляются `user_pii` (номер освобождается для новой регистрации), `user_session`, `otp_challenge` и `sms_monthly_usage` по `phone_hash`, `auth_lock`;
   - `user_consent` остаются как псевдонимизированное доказательство законности прошлой обработки (только `user_id`; `ip_hash` и `user_agent` обнуляются), срок хранения — 3 года;
   - `user_account.status = DELETED`; `user_access` → `DELETED`; событие в outbox; заявка → `COMPLETED`.
   - Записи Billing (≥ 5 лет по 402-ФЗ) ссылаются на `userId`, но ПДн не содержат. Фото удаляет Photo Service по событию `DELETED`. По тому же событию Billing Settlement Worker деактивирует сохранённые способы оплаты и просит PSP удалить токены карт; финансовые записи остаются псевдонимизированными на срок 402-ФЗ ([billing-service.md](billing-service.md#34-потребляемые-события)).
@@ -841,6 +928,7 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
 | `auth_audit_event` | помесячно `RANGE (event_id)` по границам UUIDv7 начала месяца; партиции создаются на 2 месяца вперёд | 12 месяцев, затем `DETACH` + `DROP` (архив не нужен: финансовой силы нет) |
 | `outbox_event` | посуточно по `created_at` | 3 дня |
 | `otp_challenge` | нет (≈ 0,3 млн строк/сутки, оценка) | 24 ч после `expires_at` (нужны для суточных лимитов), батчевый `DELETE` |
+| `sms_monthly_usage` | нет (≈ 2 млн номеров за месяц, оценка) | текущий и прошлый месяц, затем батчевый `DELETE` (ExpiredDataCleaner) |
 | `user_session` | нет (≈ 7,5 млн строк) | до `absolute_expires_at` (≤ 90 дней; отозванные — 1 день) |
 | `inbox_message` | нет (общая схема, [data-storage §4.3](../data-storage.md#43-общие-служебные-таблицы)) | 14 дней (≥ хранения `billing.payment-status.v1`) |
 | `idempotency_record` | нет | 24 ч |
@@ -857,6 +945,7 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
 | `user_session` | ≈ 7,5 млн (≈ 1,5 устройства на пользователя) | ≈ 2 ГБ |
 | `user_consent` | ≈ 15–20 млн (3 типа + новые редакции) | ≈ 3 ГБ |
 | `otp_challenge` | ≈ 0,3 млн/сутки, хранится 1–2 суток | < 0,2 ГБ |
+| `sms_monthly_usage` | ≈ 2 млн строк × 2 месяца | < 0,5 ГБ |
 | `user_fine_projection` | до ≈ 20 тыс./сутки (A6: верхняя оценка 2 % поездок, типично ~1 %) | ≈ 1 ГБ/год |
 | `inbox_message` | ≈ 2–3 млн событий/сутки × 14 дней | ≈ 5 ГБ |
 | `auth_audit_event` | ≈ 0,5 млн/сутки (входы, ошибки OTP, админ-действия; обычные refresh не пишутся) | ≈ 18 ГБ/год |
@@ -906,9 +995,11 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
 
 ## 5. Масштабирование и отказы
 
+Главный путь — проверка JWT — не обращается к User Service вовсе, поэтому его отказ не затрагивает пользователей, которые уже вошли, и текущие поездки. Отказы внешних провайдеров и инфраструктуры закрыты резервом (второй SMS-провайдер, кеш ключей Vault, outbox) и сказываются только на новых входах или скорости применения ограничений.
+
 **User API:**
 - Stateless, HPA по CPU 60 % и p99 `/auth/token`; минимум 3 реплики в 3 зонах.
-- Ограничители: соединения PgBouncer (пул на под — 20, общий лимит primary — 300) и bulkhead SMS-клиента.
+- Ограничители: соединения PgBouncer (пул на под — 20, общий лимит primary — 300) и bulkhead каждого SMS-провайдера.
 - Eligibility и auth используют раздельные пулы потоков: всплеск входов (утро, рассылка) не должен задерживать старты.
 - Узкое место при росте — подпись ES256 и HMAC: доли миллисекунды CPU, линейно масштабируется подами.
 
@@ -925,9 +1016,19 @@ CREATE INDEX ix_audit_user ON auth_audit_event (user_id, event_id DESC);
 
 | Отказ | Поведение |
 |---|---|
-| SMS-шлюз | тайм-аут 2 с; CB открывается при 50 % ошибок → `POST /auth/otp` отвечает `503` с `Retry-After`; refresh, профиль и eligibility работают. Новые входы невозможны — алерт; резервный SMS-провайдер — вариант развития |
-| User DB primary | failover Patroni ≤ 30 с. На это время: `auth/token`, профиль → `503`; eligibility → `503`, Trip не стартует новые поездки (fail-closed); выданные JWT продолжают работать (проверяются локально по JWKS), текущие поездки завершаются без User Service |
+| SMS-провайдер (МТС Exolve или SMS.ru) | тайм-аут 2 с; CB провайдера открывается при 50 % ошибок → весь трафик уходит другому провайдеру, у которого постоянная доля 1–5 % держит резерв проверенным; алерт. Провайдер-специфичные отказы (имя или шаблон отозваны, аккаунт, баланс) закрывает тот же failover |
+| Оба SMS-провайдера | Refresh, профиль и eligibility работают, вошедшие пользователи не затронуты. `POST /auth/otp` отвечает `503` с `Retry-After`: новые входы ждут восстановления провайдера — алерт высшего приоритета |
+| DLR не приходят | Вход не затронут; метрика доставки по операторам пустеет — алерт; повторный код уходит через другого провайдера |
+| User DB primary | Выданные JWT продолжают работать (проверяются локально по JWKS), текущие поездки завершаются без User Service. Failover Patroni ≤ 30 с; на это время `auth/token`, профиль → `503`; eligibility → `503`, и новый старт ждёт (fail-closed) |
 | Kafka / Outbox CDC | события копятся в `outbox_event` (хранение 3 дня). Ограничения из Billing применяются с задержкой; риск неоплаты покрывает авторизационный hold Billing. Eligibility продолжает отражать админ-блокировки и удаление, так как они записываются в БД синхронно |
 | Vault / KMS | ключи подписи, DEK и pepper закешированы (DEK — 1 ч, ключи — до рестарта) → вход и профиль работают. Новые поды не проходят readiness, поэтому scale-in на время отказа запрещён; ротация ключей откладывается |
 | Ядовитые события Billing | постоянная ошибка (схема, десериализация, неизвестный `userId`) — сразу DLQ и алерт, обработка партиции продолжается со следующего сообщения. Временная (БД) — пауза партиции и повтор на месте (1 с → 60 с), без DLQ ([§3.4](#34-потребляемые-события)) |
 | Перегрузка входа (атака) | грубый лимит Gateway → локальный token bucket по IP → лимиты по номеру/устройству/IP в БД → глобальный бюджет SMS. Перебор кода ограничен 5 попытками на challenge и 10 на номер в час |
+
+**Принятые компромиссы:**
+
+| Компромисс | Почему принят | Мера |
+|---|---|---|
+| `rental-eligibility` fail-closed при отказе User DB | Старт заблокированного или удалённого пользователя дороже паузы новых стартов | Failover ≤ 30 с; решение по проекции доступа в Trip — отключаемая деградация |
+| Ограничения из Billing применяются с задержкой при отказе Kafka | Долг и штрафы — проекция событий Billing, а не синхронный вызов на пути старта | Риск неоплаты покрывает авторизационный hold; админ-блокировки и удаление записываются синхронно и действуют сразу |
+| Новые входы зависят от доставки SMS | OTP по телефону — способ входа продукта | Два независимых провайдера с автоматическим переключением; повторный код уходит через другого провайдера |

@@ -1,0 +1,135 @@
+@startuml c4-command-state-machine
+!pragma layout smetana
+title C4 — уровень 4: код компонента Command State Machine
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "Command State Machine · Fleet Command Worker · проект Kotlin" {
+  class CommandStateMachine <<@Transactional>> {
+    +apply(t: StatusTransition): TransitionOutcome
+    -isPublishable(cmd: TransitionedCommand): Boolean
+  }
+
+  class StatusTransition <<data class>> {
+    commandId: UUID
+    target: CommandStatus
+    lockState: LockState?
+    deviceTime: Instant?
+    receivedAt: Instant?
+    inferred: Boolean
+    failureReason: String?
+  }
+
+  enum CommandStatus <<enum>> {
+    ACCEPTED(rank = 0)
+    SENT(rank = 1)
+    DELIVERED(rank = 2)
+    EXECUTED(rank = 3)
+    FAILED(rank = 3)
+    EXPIRED(rank = 3)
+    UNKNOWN(rank = 3)
+    +canMoveTo(next: CommandStatus): Boolean
+  }
+
+  class TransitionedCommand <<data class>> {
+    commandId: UUID
+    scooterId: UUID
+    leaseId: UUID?
+    tripId: UUID?
+    commandType: CommandType
+    fencingToken: Long
+    status: CommandStatus
+    statusVersion: Long
+  }
+
+  class LeaseResultApplier {
+    +apply(cmd: TransitionedCommand, t: StatusTransition): Unit
+  }
+
+  interface TransitionOutcome <<sealed interface>>
+
+  class Applied <<data class>> {
+    statusVersion: Long
+    eventWritten: Boolean
+  }
+
+  class Stale <<data object>>
+
+  note right of CommandStatus
+    Переход разрешён, если ранг растёт,
+    либо UNKNOWN -> EXECUTED / FAILED / EXPIRED
+    (поздний результат или сверка).
+    Каждый переход: status_version + 1.
+  end note
+
+  note bottom of LeaseResultApplier
+    EXECUTED / FAILED: lock_confirmed_state и scooter.lock_state
+    получают lockState устройства, только если lease всё ещё
+    с тем же lease_id и fencing_token.
+    UNKNOWN: lease -> QUARANTINED, phase_before_quarantine;
+    AvailabilityPolicy пересчитывает availability -> RECONCILING,
+    UPDATE scooter и ScooterAvailabilityChanged(LEASE_QUARANTINED).
+  end note
+
+  note bottom of CommandStateMachine
+    Одна транзакция apply(): переход команды, эффект на lease,
+    при карантине — availability и ScooterAvailabilityChanged(LEASE_QUARANTINED),
+    удаление строки очереди при финальном статусе и outbox.
+    Событие пишется только при leaseId != null и status != ACCEPTED.
+    0 строк в UPDATE -> Stale: дубль или опоздавший результат,
+    событие не пишется. Ручной ack MQTT — после COMMIT.
+  end note
+}
+
+package "Repositories · Fleet Command Worker" {
+  interface DeviceCommandRepository {
+    +transitionIfMonotonic(t: StatusTransition): TransitionedCommand?
+    +dequeue(commandId: UUID): Unit
+  }
+
+  interface ActiveLeaseRepository {
+    +confirmLock(leaseId: UUID, fencingToken: Long, state: LockState): Boolean
+    +quarantine(leaseId: UUID, fencingToken: Long, reason: String): Boolean
+  }
+
+  interface ScooterRepository {
+    +loadState(scooterId: UUID): ScooterState
+    +updateAvailability(scooterId: UUID, availability: Availability): Boolean
+  }
+}
+
+package "Availability Policy · Fleet Command Worker" {
+  class AvailabilityPolicy <<общий модуль>> {
+    +evaluate(state: ScooterState): Availability
+  }
+}
+
+package "Outbox Writer · Fleet Command Worker" {
+  interface OutboxWriter {
+    +append(event: DeviceCommandUpdated): Unit
+    +append(event: ScooterAvailabilityChanged): Unit
+  }
+}
+
+CommandStateMachine ..> StatusTransition : PUBACK, результат, тайм-аут, сверка
+StatusTransition ..> CommandStatus
+CommandStateMachine --> DeviceCommandRepository : условный UPDATE по рангу (§4.4.6)
+DeviceCommandRepository ..> TransitionedCommand : RETURNING
+CommandStateMachine --> LeaseResultApplier : EXECUTED / FAILED / UNKNOWN
+LeaseResultApplier --> ActiveLeaseRepository : WHERE lease_id и fencing_token совпадают
+LeaseResultApplier --> AvailabilityPolicy : UNKNOWN → RECONCILING
+LeaseResultApplier --> ScooterRepository : состояние и availability
+LeaseResultApplier --> OutboxWriter : ScooterAvailabilityChanged(LEASE_QUARANTINED)
+CommandStateMachine --> OutboxWriter : DeviceCommandUpdated, aggregateVersion = statusVersion
+CommandStateMachine ..> TransitionOutcome : возвращает
+TransitionOutcome <|.. Applied
+TransitionOutcome <|.. Stale
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс либо перечисление; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Repositories, Availability Policy и Outbox Writer — соседние компоненты
+  Fleet Command Worker, показаны только используемые типы.
+endlegend
+@enduml

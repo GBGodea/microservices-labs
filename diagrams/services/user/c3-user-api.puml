@@ -8,7 +8,7 @@ Container(gateway, "API Gateway", "HTTPS reverse proxy", "Публичные и 
 Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Проверка права старта")
 
 Container_Boundary(user_api, "User API") {
-  Component(auth_ctl, "AuthController", "Spring MVC", "POST /api/v1/auth/otp, /token, /logout")
+  Component(auth_ctl, "AuthController", "Spring MVC", "POST /api/v1/auth/otp, /token, /logout; POST /webhooks/v1/sms-dlr/** (статусы доставки)")
   Component(profile_ctl, "ProfileController", "Spring MVC", "GET/PATCH/DELETE /api/v1/users/me, POST .../consents")
   Component(admin_ctl, "AdminUserController", "Spring MVC, RBAC", "/admin/v1/users/**: карточка, поиск, блокировки")
   Component(internal_ctl, "EligibilityAndJwksController", "Spring MVC, mTLS allowlist", "GET .../rental-eligibility, GET /.well-known/jwks.json")
@@ -20,16 +20,17 @@ Container_Boundary(user_api, "User API") {
   Component(profile_svc, "ProfileAndConsentService", "Kotlin", "Профиль, согласия, заявка на удаление")
   Component(access_policy, "AccessPolicy", "Kotlin, доменная модель", "Статус доступа, причины, eligibility, accessVersion")
   Component(pii_crypto, "PiiCrypto", "Kotlin, AES-GCM / HMAC-SHA256", "Шифрование колонок ПДн, хеш телефона")
-  Component(sms_client, "SmsGatewayClient", "Resilience4j", "Тайм-аут 2 с, CB, bulkhead; messageId = challengeId")
+  Component(sms_client, "SmsGatewayClient", "Resilience4j", "SmsProvider: МТС Exolve / SMS.ru; у каждого тайм-аут 2 с, CB, bulkhead 20; provider_message_id выдаёт провайдер")
   Component(repos, "Repositories", "Spring JDBC / jOOQ", "Аккаунт, ПДн, сессии, OTP, доступ, блокировки, idempotency")
   Component(outbox, "OutboxWriter", "Kotlin", "UserAccessChanged в outbox_event в той же транзакции")
 }
 
 ContainerDb(user_db, "User DB", "PostgreSQL", "Primary через PgBouncer")
 Container(secrets, "Секреты и ключи", "Vault / KMS", "Приватные ключи JWT, DEK, pepper")
-System_Ext(sms, "SMS-шлюз", "Доставка OTP")
+System_Ext(sms, "МТС Exolve (SMS, основной)", "Доставка OTP; webhook статусов; без ключа идемпотентности и TTL")
+System_Ext(sms_backup, "SMS.ru (SMS, резервный)", "1–5 % трафика OTP и failover; ttl, защита по IP пользователя")
 
-Rel(gateway, auth_ctl, "Вход и токены", "HTTPS/JSON")
+Rel(gateway, auth_ctl, "Вход и токены; DLR /webhooks/v1/sms-dlr/**", "HTTPS/JSON")
 Rel(gateway, profile_ctl, "Профиль (JWT)", "HTTPS/JSON")
 Rel(gateway, admin_ctl, "Админ (JWT оператора)", "HTTPS/JSON")
 Rel(gateway, internal_ctl, "JWKS", "HTTPS/JSON")
@@ -57,7 +58,11 @@ Rel(access_policy, repos, "user_access, user_block")
 Rel(profile_svc, repos, "user_pii, user_consent")
 Rel(repos, user_db, "Чтение/запись", "SQL")
 Rel(outbox, user_db, "INSERT outbox_event", "SQL")
-Rel(sms_client, sms, "Отправить SMS", "HTTPS/JSON")
+Rel(sms_client, sms, "Отправить SMS (основной)", "HTTPS/JSON")
+Rel(sms_client, sms_backup, "Отправить SMS (резерв, 1–5 % и failover)", "HTTPS/JSON")
+Rel(sms, gateway, "Статусы доставки (DLR)", "HTTPS webhook")
+Rel(sms_backup, gateway, "Статусы доставки (DLR)", "HTTPS callback")
+Rel(auth_ctl, repos, "otp_challenge.delivery_status (DLR)")
 Rel(key_provider, secrets, "Приватный ключ по kid", "HTTPS, mTLS")
 Rel(pii_crypto, secrets, "DEK и pepper (кеш 1 ч)", "HTTPS, mTLS")
 

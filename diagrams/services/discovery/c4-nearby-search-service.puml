@@ -1,0 +1,127 @@
+@startuml c4-nearby-search-service
+!pragma layout smetana
+title C4 — уровень 4: код компонента NearbySearchService
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "NearbySearchService · Discovery API · проект Kotlin" {
+  class NearbySearchService {
+    +search(query: NearbyQuery, now: Instant): NearbyResponse
+    -quantize(query: NearbyQuery, cityId: UUID, generation: Long): CellKey
+    -radiusBucket(radiusM: Int): Int
+    -distanceM(query: NearbyQuery, c: Candidate): Int
+  }
+
+  class NearbyQuery <<data class>> {
+    lat: Double
+    lon: Double
+    radiusM: Int
+    limit: Int
+  }
+
+  class CellKey <<data class>> {
+    cityId: UUID
+    generation: Long
+    geohash7: String
+    radiusBucket: Int
+  }
+
+  class CellCandidates <<data class>> {
+    candidates: List<Candidate>
+    stale: Boolean
+  }
+
+  class Candidate <<data class>> {
+    scooterId: UUID
+    lat: Double
+    lon: Double
+    availability: String
+    model: String
+    batteryPercent: Int
+    locationTime: Instant
+  }
+
+  class ActiveGeneration <<data class>> {
+    generation: Long
+    lastLocationAt: Instant?
+    lastEventReceivedAt: Instant?
+  }
+
+  class NearbyResponse <<data class>> {
+    cityId: UUID?
+    outsideServiceArea: Boolean
+    items: List<NearbyItem>
+    cityTariffs: List<CityTariff>
+    freshnessThresholdSec: Int
+    indexUpdatedAt: Instant?
+    indexLagSec: Long?
+    stale: Boolean
+  }
+
+  interface CityResolver <<компонент C3>> {
+    +resolve(lat: Double, lon: Double): UUID?
+    +insideOperatingArea(cityId: UUID, lat: Double, lon: Double): Boolean
+  }
+
+  interface GenerationResolver <<компонент C3>> {
+    +active(cityId: UUID): ActiveGeneration?
+  }
+
+  interface NearbyResponseCache <<компонент C3>> {
+    +candidates(key: CellKey): CellCandidates
+  }
+
+  interface IndexReader <<компонент C3>> {
+    +geoSearch(key: CellKey, gen: ActiveGeneration): CellCandidates
+  }
+
+  interface FreshnessPolicy <<компонент C3>> {
+    +isVisible(c: Candidate, now: Instant): Boolean
+  }
+
+  interface TariffSelector <<компонент C3>> {
+    +select(cityId: UUID, model: String, now: Instant): CityTariff?
+    +cityTariffs(cityId: UUID, now: Instant): List<CityTariff>
+  }
+
+  NearbySearchService ..> NearbyQuery : принимает
+  NearbySearchService --> CityResolver : 1. город точки
+  NearbySearchService --> GenerationResolver : 2. поколение
+  GenerationResolver ..> ActiveGeneration : возвращает
+  NearbySearchService ..> CellKey : 3. квантует
+  NearbySearchService --> NearbyResponseCache : 4. кандидаты ячейки
+  NearbyResponseCache ..> CellKey : ключ кеша
+  NearbyResponseCache ..> CellCandidates : возвращает
+  NearbyResponseCache --> IndexReader : промах: GEOSEARCH + HMGET
+  CellCandidates *-- Candidate : до 150
+  NearbySearchService --> FreshnessPolicy : 5. фильтр свежести
+  NearbySearchService --> TariffSelector : 6. тариф на модель
+  NearbySearchService ..> NearbyResponse : собирает
+
+  note bottom of NearbySearchService
+    Нет города в 2 км от зоны: 200, пустой items,
+    outsideServiceArea = true. Нет поколения:
+    503 INDEX_NOT_READY (Retry-After: 10).
+    Кеш хранит кандидатов ячейки, а не ответ: дистанция
+    от настоящей точки, distance ≤ radiusM, свежесть
+    и AVAILABLE, сортировка и limit — на каждый запрос.
+  end note
+
+  note bottom of CellKey
+    generation в ключе: после switch_generation
+    кеш не отдаёт кандидатов старого поколения.
+    Промах: GEOSEARCH BYRADIUS radiusBucket + 110 м
+    COUNT 150 и HMGET карточек с реплики.
+    Redis недоступен: ответ ячейки не старше 30 с
+    со stale = true, иначе 503 DEPENDENCY_UNAVAILABLE.
+  end note
+}
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; сплошная стрелка — вызов;
+  пунктир — использование типа; ромб — композиция.
+  «компонент C3» — соседний компонент Discovery API, видимый через интерфейс.
+  Только чтение: транзакций и записи в индекс у компонента нет.
+endlegend
+@enduml

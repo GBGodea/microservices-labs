@@ -52,10 +52,10 @@ System_Boundary(platform, "Платформа аренды самокатов") 
     Container(photo_api, "Photo API", "Kotlin, Spring Boot", "Сессии загрузки, presigned URL, удержания")
     Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Проверка, превью, дедуп, ретенция")
     ContainerDb(photo_db, "Photo DB", "PostgreSQL", "photo — помесячные партиции, photo_retention_hold, photo_phash, photo_processing_job; не шардируется (по триггеру — ownerUserId, бакет в последнем байте photoId)")
-    ContainerDb(s3, "Photo Object Storage", "S3-совместимое объектное хранилище", "scooter-photos-originals (SSE-KMS, Object Lock), scooter-photos-derivatives")
+    ContainerDb(s3, "Photo Object Storage", "Yandex Object Storage (регион РФ)", "scooter-photos-originals (SSE-KMS, Object Lock), scooter-photos-derivatives")
   }
 
-  ContainerDb(archive, "Archive Store (платформенное архивное хранилище)", "S3-совместимое, регион РФ; SSE, versioning + Object Lock на срок хранения", "Parquet + манифест SHA-256: trip-archive/ (Trip, старше 13 мес., 5 лет), Billing Archive (compliance, 5 лет после отчётного года; сырые webhook, реестры PSP); также архивы Fleet, Pricing, Geofence (data-storage §6.4)")
+  ContainerDb(archive, "Archive Store (платформенное архивное хранилище)", "Yandex Object Storage (регион РФ); SSE, versioning + Object Lock на срок хранения", "Parquet + манифест SHA-256: trip-archive/ (Trip, старше 13 мес., 5 лет), Billing Archive (compliance, 5 лет после отчётного года; сырые webhook, реестры PSP); также архивы Fleet, Pricing, Geofence (data-storage §6.4)")
 
   Container(cdc, "Outbox CDC", "Kafka Connect + Debezium Outbox Event Router", "Читает outbox_event из WAL, публикует в топик из поля topic")
   ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "10 топиков — см. c4-events")

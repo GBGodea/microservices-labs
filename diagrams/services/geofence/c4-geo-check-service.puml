@@ -1,0 +1,156 @@
+@startuml c4-geo-check-service
+!pragma layout smetana
+title C4 — уровень 4: код компонента GeoCheckService
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "GeoCheckService · Geofence API · проект Kotlin" {
+  class GeoCheckService {
+    +check(cmd: GeoCheckCommand): GeoCheckResult
+    -findExisting(cmd: GeoCheckCommand): GeoCheckResult?
+    -operationKey(cmd: GeoCheckCommand, decision: Decision): String
+    -persist(cmd: GeoCheckCommand, decision: ZoneDecision?, remeasure: NeedRemeasure?): GeoCheckResult
+  }
+
+  class GeoCheckCommand <<data class>> {
+    kind: CheckKind
+    tripId: UUID
+    finishOperationId: UUID?
+    scooterId: UUID
+    cityId: UUID
+    measurement: SignedMeasurement
+    checkedAt: Instant
+  }
+
+  class OperationKeys <<object>> {
+    +start(measurementId: UUID): String
+    +finishFinal(finishOperationId: UUID): String
+    +finishAttempt(finishOperationId: UUID, measurementId: UUID): String
+  }
+
+  class ViolationEvidence <<data class>> {
+    evidenceId: UUID
+    checkId: UUID
+    reasonCode: ReasonCode
+    policyVersion: Int
+    versionChecksum: String
+    signedMeasurement: SignedMeasurement
+    signingKeyJwk: Jwk
+    evidenceHash: ByteArray
+    retainUntil: LocalDate
+  }
+
+  class GeoCheckResult <<data class>> {
+    checkId: UUID
+    decision: Decision
+    reasonCode: ReasonCode
+    policyVersion: Int?
+    zoneVersionId: UUID?
+    zoneIds: List<UUID>
+    violationEvidenceId: UUID?
+    nearestParking: NearestParking?
+    checkedAt: Instant
+    replayed: Boolean
+  }
+
+  note bottom of GeoCheckService
+    findExisting: START:{measurementId}; для FINISH сначала
+    финальный FINISH:{finishOperationId}, затем попытка
+    FINISH:{finishOperationId}:{measurementId}. Найден — replayed = true;
+    другие scooterId/cityId → 422 IDEMPOTENCY_KEY_REUSED.
+    Неверная подпись → 422 MEASUREMENT_SIGNATURE_INVALID,
+    нет версии города → 422 CITY_NOT_CONFIGURED.
+    Проверка и оценка идут в памяти, вне транзакции.
+  end note
+
+}
+
+package "MeasurementVerifier · Geofence API" {
+  class MeasurementVerifier {
+    +verify(scooterId: UUID, m: SignedMeasurement, kind: CheckKind, checkedAt: Instant): VerificationOutcome
+  }
+
+  interface VerificationOutcome <<sealed interface>>
+
+  class Verified <<data class>> {
+    signingKeyJwk: Jwk
+  }
+
+  class NeedRemeasure <<data class>> {
+    reasonCode: ReasonCode
+  }
+}
+
+package "SigningKeyCache · Geofence API" {
+  interface SigningKeyCache {
+    +get(kid: String): Jwk?
+  }
+}
+
+package "ZonePolicyEvaluator · Geofence API" {
+  class ZonePolicyEvaluator {
+    +evaluate(cityId: UUID, kind: CheckKind, m: SignedMeasurement, checkedAt: Instant): ZoneDecision
+  }
+
+  class ZoneDecision <<data class>> {
+    decision: Decision
+    reasonCode: ReasonCode
+    zoneVersionId: UUID
+    policyVersion: Int
+    versionChecksum: String
+    zoneIds: List<UUID>
+    violatedZones: List<ZoneRef>
+    nearestParking: NearestParking?
+    speedLimitKmh: Int?
+  }
+}
+
+package "SpatialIndexRegistry · Geofence API" {
+  interface SpatialIndexRegistry {
+    +indexFor(cityId: UUID, at: Instant): CityIndex?
+  }
+}
+
+package "GeoCheckRepository · Geofence API" {
+  interface GeoCheckRepository {
+    +findCheckId(tripId: UUID, operationKey: String): UUID?
+    +findCheck(checkId: UUID): GeoCheckResult?
+    +insertKey(tripId: UUID, operationKey: String, checkId: UUID): Boolean
+    +insertCheck(result: GeoCheckResult, cmd: GeoCheckCommand): Unit
+    +insertEvidence(evidence: ViolationEvidence): Unit
+  }
+}
+
+note bottom of GeoCheckRepository
+  persist() — одна транзакция: INSERT geo_check_key
+  ON CONFLICT DO NOTHING (false → откат и результат
+  победителя), INSERT geo_check, при ALLOWED_WITH_VIOLATION —
+  INSERT violation_evidence. Ответ — только после COMMIT.
+  Ключ: финальное решение → FINISH:{finishOperationId},
+  NEED_REMEASURE → ключ попытки (не финален).
+  Только INSERT/SELECT: UPDATE/DELETE роли запрещены.
+end note
+
+GeoCheckService ..> GeoCheckCommand : принимает команду
+GeoCheckService --> OperationKeys : строит ключ geo_check_key
+GeoCheckService --> MeasurementVerifier : подпись, свежесть, точность
+MeasurementVerifier ..> VerificationOutcome : возвращает
+VerificationOutcome <|.. Verified
+VerificationOutcome <|.. NeedRemeasure
+GeoCheckService --> ZonePolicyEvaluator : только после Verified
+ZonePolicyEvaluator ..> ZoneDecision : возвращает
+GeoCheckService ..> ViolationEvidence : создаёт при ALLOWED_WITH_VIOLATION
+GeoCheckService --> GeoCheckRepository : повтор? / запись
+GeoCheckRepository ..> GeoCheckResult : хранит и читает
+MeasurementVerifier --> SigningKeyCache : открытый ключ Telemetry по kid
+ZonePolicyEvaluator --> SpatialIndexRegistry : индекс версии города на checkedAt
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты MeasurementVerifier, SigningKeyCache, ZonePolicyEvaluator,
+  SpatialIndexRegistry и GeoCheckRepository — соседние компоненты Geofence API,
+  показаны только используемые типы.
+endlegend
+@enduml

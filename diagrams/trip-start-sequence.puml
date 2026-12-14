@@ -27,7 +27,7 @@ queue "MQTT Broker" as mqtt
 participant "Бортовая\nсистема" as device
 queue "Kafka" as kafka
 participant "Billing API" as billing
-participant "PSP" as psp
+participant "CloudPayments\n(PSP)" as psp
 
 == Приём команды: только локальная транзакция, без синхронных вызовов сервисов ==
 client -> gw : POST /api/v1/trips {scooterId}\nIdempotency-Key, Authorization: Bearer
@@ -77,7 +77,7 @@ end note
 
 == Авторизация средств ==
 tw -> billing : POST /internal/v1/payment-authorizations (тайм-аут 4 с)\n{operationKey: "{tripId}:authorize", amount}
-billing -> psp : авторизация (idempotency key; тайм-аут PSP 3 с)
+billing -> psp : tokens/auth, InvoiceId = {tripId}:authorize,\nX-Request-ID; тайм-аут 3 с
 
 alt явный отказ
   psp --> billing : declined
@@ -89,7 +89,7 @@ else исход неизвестен (тайм-аут PSP или тайм-аут
   psp --> billing : тайм-аут / потерянный ответ
   billing --> tw : 201 {status: PENDING_RECONCILIATION}
   tw -> tdb : saga_step AWAIT_AUTHORIZATION (WAITING);\nUNLOCK не отправлять
-  billing -> psp : сверка по merchant reference
+  billing -> psp : v2/payments/find по InvoiceId
   loop опрос с backoff 1, 2, 4, 8, 16, 30 с; дедлайн 2 мин
     tw -> billing : GET /internal/v1/payment-authorizations/{id}
     billing --> tw : AUTHORIZED | DECLINED | PENDING_RECONCILIATION

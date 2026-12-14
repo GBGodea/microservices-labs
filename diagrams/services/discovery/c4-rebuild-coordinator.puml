@@ -1,0 +1,163 @@
+@startuml c4-rebuild-coordinator
+!pragma layout smetana
+title C4 — уровень 4: код компонента RebuildCoordinator
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "RebuildCoordinator · Discovery Projector · проект Kotlin" {
+  class RebuildCoordinator {
+    +poll(): Unit
+    +handle(request: RebuildRequest): Unit
+    -rebuildCity(request: RebuildRequest, cityId: UUID): RebuildStatus
+  }
+
+  class RebuildRequest <<data class>> {
+    streamId: String
+    rebuildId: UUID
+    cityIds: List<UUID>
+    trigger: RebuildTrigger
+    reason: String?
+    requestedAt: Instant
+  }
+
+  enum RebuildTrigger {
+    MANUAL
+    AUTO_MISSING_GENERATION
+    AUTO_NEW_CITY
+    AUTO_FAILOVER
+    AUTO_LOST_WRITES
+    AUTO_OFFSET_RESET
+    SCHEDULED
+  }
+
+  class CityRebuildContext <<data class>> {
+    rebuildId: UUID
+    cityId: UUID
+    fromGeneration: Long?
+    toGeneration: Long
+    phase: RebuildPhase
+    scooters: Int
+    locations: Int
+    tariffs: Int
+    zones: Int
+  }
+
+  enum RebuildPhase {
+    SCOOTERS
+    LOCATIONS
+    TARIFFS
+    ZONES
+    VERIFY
+  }
+
+  enum RebuildStatus {
+    QUEUED
+    RUNNING
+    SWITCHING
+    COMPLETED
+    FAILED
+  }
+
+  class CityRebuildLock {
+    +acquire(cityId: UUID, rebuildId: UUID): Boolean
+    +extend(cityId: UUID, rebuildId: UUID): Boolean
+    +release(cityId: UUID, rebuildId: UUID): Unit
+  }
+
+  class GenerationFiller {
+    +splitLocationsByCity(cityIds: List<UUID>): Map<UUID, List<LocationRow>>
+    +loadScooters(ctx: CityRebuildContext): Int
+    +loadLocations(ctx: CityRebuildContext, rows: List<LocationRow>): Int
+    +loadTariffs(ctx: CityRebuildContext): Int
+    +loadZones(ctx: CityRebuildContext): Int
+  }
+
+  class RebuildVerifier {
+    +verify(ctx: CityRebuildContext): String?
+  }
+
+  class RebuildStatusStore {
+    +update(ctx: CityRebuildContext, status: RebuildStatus, error: String?): Unit
+  }
+
+  interface FleetSnapshotClient <<компонент C3>> {
+    +scooters(cityId: UUID, pageToken: String?): ScooterPage
+  }
+
+  interface TelemetrySnapshotClient <<компонент C3>> {
+    +locations(measuredAfter: Instant, pageToken: String?): LocationPage
+  }
+
+  interface PricingClient <<компонент C3>> {
+    +currentTariffs(cityId: UUID): List<TariffVersion>
+  }
+
+  interface GeofenceClient <<компонент C3>> {
+    +current(cityId: UUID): GeofenceVersionRef
+    +geometry(versionId: UUID): GeofenceVersion
+  }
+
+  interface ZoneGeometryService <<компонент C3>> {
+    +simplify(version: GeofenceVersion): ZoneSet
+  }
+
+  interface ProjectionWriter <<компонент C3>> {
+    +startBuilding(cityId: UUID, generation: Long): Unit
+    +switchGeneration(cityId: UUID, generation: Long): Unit
+    +unlinkGeneration(cityId: UUID, generation: Long): Unit
+  }
+
+  RebuildCoordinator ..> RebuildRequest : XREADGROUP / XAUTOCLAIM
+  RebuildRequest --> RebuildTrigger
+  RebuildCoordinator --> CityRebuildLock : 1. блокировка города
+  RebuildCoordinator ..> CityRebuildContext : ведёт по фазам
+  CityRebuildContext --> RebuildPhase
+  RebuildCoordinator --> ProjectionWriter : 2. building, 8. switch, 9. UNLINK
+  RebuildCoordinator --> GenerationFiller : 3–6. заливка g{n+1}
+  RebuildCoordinator --> RebuildVerifier : 7. проверка
+  RebuildCoordinator --> RebuildStatusStore : статус и прогресс
+  RebuildStatusStore ..> RebuildStatus
+  GenerationFiller --> ProjectionWriter : apply_* в g{n+1}
+  GenerationFiller --> FleetSnapshotClient : 3. snapshot города
+  GenerationFiller --> TelemetrySnapshotClient : 4. один snapshot на всё перестроение
+  GenerationFiller --> PricingClient : 5. тарифы города
+  GenerationFiller --> GeofenceClient : 6. версия и геометрия зон
+  GenerationFiller --> ZoneGeometryService : 6. упрощение, checksum
+
+  note bottom of CityRebuildLock
+    dsc:{cityId}:rebuild-lock = rebuildId,
+    SET NX PX 120000, продление каждые 30 с.
+    Под упал: блокировка истекает, запрос без XACK
+    через 5 мин забирает XAUTOCLAIM другой под,
+    недостроенное g{n+1} удаляется, всё заново.
+  end note
+
+  note right of ProjectionWriter
+    После SET building функции записи требуют оба поколения:
+    устаревшее представление получает GEN_MISMATCH,
+    поэтому событие не может пройти мимо g{n+1}.
+    switch_generation — одна Lua-функция: SET gen n+1, DEL building.
+    UNLINK g{n} — через 60 с после переключения, затем XACK.
+  end note
+
+  note bottom of GenerationFiller
+    Snapshot Telemetry не фильтруется по городу: он читается
+    один раз на всё перестроение (splitLocationsByCity),
+    loadLocations получает уже разложенные строки города.
+  end note
+
+  note bottom of RebuildVerifier
+    Карточек в g{n+1} ≥ 90 % от g{n} (если g{n} есть),
+    зоны загружены, checksum совпал. Иначе FAILED:
+    g{n+1} удаляется, g{n} продолжает обслуживать чтение.
+  end note
+}
+
+legend bottom
+  UML: прямоугольник — класс, перечисление либо интерфейс; сплошная стрелка — вызов
+  или ссылка; пунктир — использование типа. «компонент C3» — соседний компонент
+  Discovery Projector. Транзакций БД нет: атомарны отдельные Redis Functions,
+  целостность перестроения держат блокировка города, поколения и XACK в конце.
+endlegend
+@enduml

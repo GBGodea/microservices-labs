@@ -3,12 +3,13 @@
 Каталог — сводка по девяти сервисам. Для каждого сервиса есть отдельный детальный документ (каталог `docs/services/`). В нём:
 
 - диаграмма C3 для каждого контейнера: и API, и каждого worker;
+- диаграмма C4 ключевого компонента каждого контейнера (подраздел «C4: код компонента …» в разделе «Компоненты (C3)»; указатель — [lab-01](lab-01.md#c4-код-ключевых-компонентов-18-контейнеров));
 - полное описание API — REST, события Kafka и MQTT;
 - схема хранения с индексами, партиционированием и шардированием, масштабирование.
 
 Контейнеры всех девяти сервисов и их связи показаны на [C2 платформы](../diagrams/rendered/c4-containers.svg).
 
-Общие правила API и событий: [api-conventions.md](api-conventions.md). Хранение данных и выбор PostgreSQL: [data-storage.md](data-storage.md) и [ADR-002](adr/ADR-002-storage.md).
+Общие правила API и событий: [api-conventions.md](api-conventions.md). Хранение данных и выбор PostgreSQL: [data-storage.md](data-storage.md) и [ADR-002](adr/ADR-002-storage.md). Внешние провайдеры (платежи, SMS, объектное хранилище): [ADR-004](adr/ADR-004-external-providers.md).
 
 Для всех сервисов:
 
@@ -17,24 +18,24 @@
 - **Workers — отдельные контейнеры** (deployment) со своим масштабированием и своей C3-диаграммой. Они не встраиваются в процесс API.
 - Публикацию outbox в Kafka выполняет платформенный **Outbox CDC** (Kafka Connect + Debezium). Он читает WAL сервисных БД, поэтому у сервисов нет собственных relay-процессов.
 - Все кластеры PostgreSQL — версии 17+: logical-слоты Debezium создаются с `failover = true` и переживают переключение primary ([data-storage.md §2.2](data-storage.md#22-версия-и-расширения)). Окна PITR ([data-storage.md §8.5](data-storage.md#85-бэкапы-и-pitr)): Billing — 35 сут; Trip, Fleet, Pricing, Photo, Geofence, User — 14 сут; Telemetry — 7 сут. Discovery Index не восстанавливается из бэкапа, а перестраивается.
-- Данные старше горячего окна выгружаются в Parquet в платформенное архивное хранилище **Archive Store** (S3-совместимое в РФ, SSE, versioning и Object Lock на весь срок хранения) — [data-storage.md §6.4](data-storage.md#64-архивирование-detach--parquet--drop).
+- Данные старше горячего окна выгружаются в Parquet в платформенное архивное хранилище **Archive Store** (Yandex Object Storage в РФ, SSE, versioning и Object Lock на весь срок хранения) — [data-storage.md §6.4](data-storage.md#64-архивирование-detach--parquet--drop).
 - Технологии — проектный выбор. Достижение требуемой нагрузки подтверждается измерениями.
 
 Зависимости ниже разделены на **синхронные** и **событийные**: отсутствие прямого RPC не означает отсутствия зависимости от поступления данных.
 
 ## Сводная таблица
 
-| # | Сервис | Bounded context | Контейнеры | Хранилище | Документ |
-| ---: | --- | --- | --- | --- | --- |
-| 1 | User Service | User Management | User API, User Worker | User DB (PostgreSQL) | [user-service.md](services/user-service.md) |
-| 2 | Fleet Service | Fleet & IoT | Fleet API, Fleet Command Worker, Fleet Event Worker | Fleet DB (PostgreSQL) | [fleet-service.md](services/fleet-service.md) |
-| 3 | Telemetry Service | Fleet & IoT | Telemetry Ingestor, Telemetry API | Telemetry DB (PostgreSQL + TimescaleDB) | [telemetry-service.md](services/telemetry-service.md) |
-| 4 | Discovery Service | Discovery | Discovery API, Discovery Projector | Discovery Index (Redis Cluster) | [discovery-service.md](services/discovery-service.md) |
-| 5 | Trip Service | Rental | Trip API, Trip Saga Worker | Trip DB (PostgreSQL + read replica) | [trip-service.md](services/trip-service.md) |
-| 6 | Pricing Service | Pricing | Pricing API | Pricing DB (PostgreSQL) | [pricing-service.md](services/pricing-service.md) |
-| 7 | Billing Service | Billing | Billing API, Billing Settlement Worker, Billing Reconciliation Worker | Billing DB (PostgreSQL) | [billing-service.md](services/billing-service.md) |
-| 8 | Geofence Service | Geofencing | Geofence API | Geofence DB (PostgreSQL + PostGIS) | [geofence-service.md](services/geofence-service.md) |
-| 9 | Photo Service | Photo Evidence | Photo API, Photo Processing Worker | Photo DB (PostgreSQL) + Photo Object Storage (S3) | [photo-service.md](services/photo-service.md) |
+| # | Сервис | Bounded context | Контейнеры | Хранилище | Внешние провайдеры | Документ |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 1 | User Service | User Management | User API, User Worker | User DB (PostgreSQL) | SMS для OTP: МТС Exolve (основной), SMS.ru (резервный, активен) | [user-service.md](services/user-service.md) |
+| 2 | Fleet Service | Fleet & IoT | Fleet API, Fleet Command Worker, Fleet Event Worker | Fleet DB (PostgreSQL) | — | [fleet-service.md](services/fleet-service.md) |
+| 3 | Telemetry Service | Fleet & IoT | Telemetry Ingestor, Telemetry API | Telemetry DB (PostgreSQL + TimescaleDB) | — | [telemetry-service.md](services/telemetry-service.md) |
+| 4 | Discovery Service | Discovery | Discovery API, Discovery Projector | Discovery Index (Redis Cluster) | — | [discovery-service.md](services/discovery-service.md) |
+| 5 | Trip Service | Rental | Trip API, Trip Saga Worker | Trip DB (PostgreSQL + read replica) | — | [trip-service.md](services/trip-service.md) |
+| 6 | Pricing Service | Pricing | Pricing API | Pricing DB (PostgreSQL) | — | [pricing-service.md](services/pricing-service.md) |
+| 7 | Billing Service | Billing | Billing API, Billing Settlement Worker, Billing Reconciliation Worker | Billing DB (PostgreSQL) | Платежи: CloudPayments (основной), ЮKassa (запасной) | [billing-service.md](services/billing-service.md) |
+| 8 | Geofence Service | Geofencing | Geofence API | Geofence DB (PostgreSQL + PostGIS) | — | [geofence-service.md](services/geofence-service.md) |
+| 9 | Photo Service | Photo Evidence | Photo API, Photo Processing Worker | Photo DB (PostgreSQL) + Photo Object Storage | Yandex Object Storage (запасной — Cloud.ru Evolution) | [photo-service.md](services/photo-service.md) |
 
 Итого 18 прикладных контейнеров. У Pricing и Geofence worker-ов нет, потому что у них нет фоновой работы: события публикует Outbox CDC, а кеш правил Geofence обновляется внутри API.
 
@@ -63,7 +64,7 @@
 
 **Dependencies:**
 
-- Синхронно — SMS-шлюз.
+- Синхронно — SMS-шлюз: МТС Exolve (основной) и SMS.ru (резервный, постоянно получает 1–5 % трафика) через `SmsGatewayClient` ([ADR-004](adr/ADR-004-external-providers.md)).
 - Событийно — Billing (`PaymentStatusChanged`, `FineIssued`, `FineStatusChanged`).
 
 **Communication:** HTTPS/REST. Публикует `UserAccessChanged` (потребители — Trip Saga Worker, Photo Processing Worker, Billing Settlement Worker). Клиентские JWT проверяются Gateway и сервисами локально по JWKS; ключи подписи JWT хранятся в Vault/KMS. Бизнес-право старта проверяет Trip. Операторов User Service не аутентифицирует: их JWT выпускает корпоративный OIDC IdP (см. [инфраструктуру](#инфраструктурные-компоненты)).
@@ -111,7 +112,7 @@
 
 **Bounded context:** Fleet & IoT. **Владелец:** команда IoT/парка. **Детально:** [telemetry-service.md](services/telemetry-service.md).
 
-**Responsibility:** приём, нормализация и дедупликация GPS, заряда и heartbeat; отбраковка некорректных измерений; **подпись измерений** (Ed25519) для неотрекаемых геопроверок. Сервис не назначает поездку и не разрешает разблокировку.
+**Responsibility:** приём, нормализация и дедупликация GPS, заряда и heartbeat; отбраковка некорректных измерений; **подпись измерений** (Ed25519) для целостных и проверяемых геопроверок. Сервис не назначает поездку и не разрешает разблокировку.
 
 **Containers:**
 
@@ -245,7 +246,7 @@
 **Dependencies:**
 
 - Синхронно:
-  - PSP;
+  - PSP — CloudPayments (основной), ЮKassa (запасной) через PSP Client (ACL) ([ADR-004](adr/ADR-004-external-providers.md));
   - Pricing — только Billing Settlement Worker (`/internal/v1/price-calculations`, `/internal/v1/signing-keys`);
   - Trip API — Billing Reconciliation Worker, `GET /internal/v1/trips/{tripId}` для осиротевших hold;
   - Photo API — Billing API, `GET /internal/v1/photos/{photoId}` при обжаловании;
@@ -262,7 +263,7 @@
 
 **Containers:** **Geofence API** (worker не нужен). Пространственный индекс (JTS) держится в памяти каждой реплики и обновляется по `geofence.version.v1`.
 
-**Owned Data:** `Geofence`, `GeofenceVersion`, `GeoPolicy`, `GeoCheck`, `ViolationEvidence`. Свидетельство содержит **подписанное Telemetry измерение** и поэтому неотрекаемо.
+**Owned Data:** `Geofence`, `GeofenceVersion`, `GeoPolicy`, `GeoCheck`, `ViolationEvidence`. Свидетельство содержит **подписанное Telemetry измерение** и поэтому целостно и проверяемо.
 
 **Storage:** Geofence DB (PostgreSQL + PostGIS, GiST). `geo_check` партиционирована помесячно.
 
@@ -291,7 +292,7 @@
 
 **Owned Data:** `Photo`, `PhotoProcessingJob`, `PhotoRetentionHold`, `PhotoPhash`, `PhotoAccessAudit`; бинарные объекты.
 
-**Storage:** метаданные хранятся в Photo DB (PostgreSQL, помесячные партиции). Бинарные файлы — в Photo Object Storage (S3-совместимое хранилище, SSE-KMS, Object Lock для удержаний, lifecycle). Файлы загружаются напрямую по presigned URL, минуя Gateway.
+**Storage:** метаданные хранятся в Photo DB (PostgreSQL, помесячные партиции). Бинарные файлы — в Photo Object Storage на Yandex Object Storage ([ADR-004](adr/ADR-004-external-providers.md)): SSE-KMS по умолчанию для бакета, Object Lock для удержаний, lifecycle с переводом в COLD через 30 сут, три копии в трёх зонах доступности. Файлы загружаются напрямую по presigned URL, минуя Gateway.
 
 Ретенция (предлагаемая, [photo-service.md §4.7](services/photo-service.md#47-ретенция-удержания-удаление)): `TRIP_PARKING` — 90 дней, `DAMAGE_REPORT` — 180 дней, `FINE_APPEAL` — 180 дней; фото под удержанием `FINE` / `FINE_APPEAL` / `LEGAL` хранятся до снятия удержания и ещё 3 года; отклонённые — 30 дней; tombstone удалённого фото — 30 дней.
 
@@ -302,7 +303,7 @@
 - Внутренний: `GET /internal/v1/photos/{photoId}`; allowlist — `trip-saga-worker` (сверка фото парковки), `fleet-api` (фото отчётов о повреждении), `billing-api` (фото обжалования: владелец, `purpose = FINE_APPEAL`, статус `VALIDATED`).
 - `/admin/v1/photos/...`.
 
-**Dependencies:** синхронно — объектное хранилище и KMS (SSE-KMS). Событийно потребляет:
+**Dependencies:** синхронно — объектное хранилище (Yandex Object Storage) и KMS (SSE-KMS). Событийно потребляет:
 
 - `user.access.v1` — удаление аккаунта;
 - `billing.fine.v1` — удержания.
@@ -317,7 +318,7 @@
 - Kafka и Schema Registry;
 - MQTT-брокер (EMQX);
 - Outbox CDC (Kafka Connect + Debezium);
-- S3-совместимое объектное хранилище (фото; платформенное архивное хранилище Archive Store — архивы Trip, Billing, Fleet, Geofence и журнала расчётов Pricing в Parquet, versioning и Object Lock на срок хранения);
+- S3-совместимое объектное хранилище — Yandex Object Storage (фото; платформенное архивное хранилище Archive Store — архивы Trip, Billing, Fleet, Geofence и журнала расчётов Pricing в Parquet, versioning и Object Lock на срок хранения);
 - корпоративный OIDC IdP — внешняя система: аутентификация операторов с MFA, claims `roles[]` и `cityIds[]`; Gateway проверяет операторские JWT по JWKS IdP ([api-conventions.md §2.2](api-conventions.md#22-оператор));
 - Vault — секреты сервисов и ключи подписи с ротацией: Transit хранит Ed25519-ключ подписи измерений Telemetry; там же — приватные ключи подписи котировок Pricing и JWT User. Сервисы кешируют ключи в памяти и при кратком отказе Vault продолжают подписывать;
 - KMS — шифрование на стороне хранилища (S3 SSE-KMS для фото) и envelope-шифрование ключей;

@@ -8,11 +8,12 @@ left to right direction
 package "Saga Step Executor · Trip Saga Worker · проект Kotlin" {
   class SagaStepExecutor {
     +execute(claim: ClaimedStep): Unit
-    -recordOutcome(claim: ClaimedStep, outcome: StepOutcome): Unit
+    -handlerFor(stepType: StepType): StepHandler
   }
 
   class ClaimedStep <<data class>> {
     stepId: UUID
+    operationId: UUID
     tripId: UUID
     stepType: StepType
     workerId: String
@@ -23,19 +24,17 @@ package "Saga Step Executor · Trip Saga Worker · проект Kotlin" {
     idempotencyKey: String
   }
 
-  class StepDispatcher {
-    +dispatch(claim: ClaimedStep): StepOutcome
-  }
-
-  class RetryPolicy {
-    +nextAttemptAt(claim: ClaimedStep, now: Instant): Instant?
+  interface StepHandler {
+    stepTypes: Set<StepType>
+    +attempt(claim: ClaimedStep): StepOutcome
   }
 
   interface StepOutcome <<sealed interface>>
 
   class Completed <<data class>> {
-    nextStep: StepType?
-    nextTripStatus: TripStatus?
+    tripTransition: TripStatus?
+    nextStep: NewSagaStep?
+    tripEnded: TripEnded?
   }
 
   class Waiting <<data class>> {
@@ -48,36 +47,149 @@ package "Saga Step Executor · Trip Saga Worker · проект Kotlin" {
     retryable: Boolean
   }
 
-  class StepCommitter {
-    +commit(claim: ClaimedStep, outcome: StepOutcome): Unit
+  class StepCommitter <<@Transactional>> {
+    +commit(claim: ClaimedStep, outcome: StepOutcome): CommitResult
   }
 
-  SagaStepExecutor ..> ClaimedStep : получает захваченный шаг
-  SagaStepExecutor --> StepDispatcher : выполняет одну попытку
-  StepDispatcher ..> StepOutcome : возвращает результат шага
-  StepOutcome <|.. Completed
-  StepOutcome <|.. Waiting
-  StepOutcome <|.. Failed
-  SagaStepExecutor --> StepCommitter : передаёт результат на фиксацию
-  StepCommitter ..> StepOutcome : выбирает запись по исходу
-  StepCommitter --> RetryPolicy : считает backoff с jitter и дедлайн
+  class RetryPolicy {
+    +nextAttemptAt(claim: ClaimedStep, compensation: Boolean, now: Instant): Instant?
+  }
 
-  note bottom of StepDispatcher
-    Выбирает обработчик старта, завершения
-    или компенсации по stepType.
-    Внешний вызов идёт вне транзакции БД.
-  end note
+  interface CommitResult <<sealed interface>>
 
-  note bottom of StepCommitter
-    В одной транзакции проверяет владельца захвата
-    и версию поездки, фиксирует результат и следующий шаг.
-    При ENDED записывает TripEnded в outbox.
-    После исчерпания попыток или дедлайна: DEAD и trip_review.
-  end note
+  class Committed <<data object>>
+
+  class LostClaim <<data object>>
+
+  class VersionConflict <<data object>>
+
+  enum SagaStepStatus {
+    PENDING
+    RUNNING
+    RETRY
+    WAITING
+    DONE
+    FAILED
+    DEAD
+    CANCELLED
+  }
 }
 
+package "Scheduler · Trip Saga Worker" {
+  class Scheduler {
+    +pollReady(): Unit
+    +returnExpiredClaims(): Int
+  }
+}
+
+package "Start Saga Steps · Trip Saga Worker" {
+  class StartStepHandlers
+}
+
+package "Finish Saga Steps · Trip Saga Worker" {
+  class FinishStepHandlers
+}
+
+package "Compensation & Reconciliation · Trip Saga Worker" {
+  class CompensationHandlers
+}
+
+package "Fleet / Billing / Check Clients · Trip Saga Worker" {
+  interface FleetClient
+  interface BillingClient
+  interface CheckClients
+}
+
+package "Trip State Machine & Policies · Trip Saga Worker" {
+  class TripStateMachine {
+    +requireTransition(from: TripStatus, to: TripStatus): Unit
+  }
+}
+
+package "Trip Repository · Trip Saga Worker" {
+  interface SagaStepRepository {
+    +claimReady(workerId: String, limit: Int = 50): List<ClaimedStep>
+    +complete(stepId: UUID, workerId: String, result: JsonObject?): Boolean
+    +wait(stepId: UUID, workerId: String, correlationKey: String, wakeAt: Instant): Boolean
+    +scheduleRetry(stepId: UUID, workerId: String, nextRunAt: Instant, error: String): Boolean
+    +markDead(stepId: UUID, workerId: String, error: String): Boolean
+    +insertNext(step: NewSagaStep): Unit
+  }
+
+  interface TripRepository {
+    +transition(tripId: UUID, expectedVersion: Long, to: TripStatus): Boolean
+    +insertTransition(tripId: UUID, from: TripStatus, to: TripStatus, stepId: UUID): Unit
+    +openReview(tripId: UUID, reason: ReviewReason, priority: Int): Unit
+  }
+}
+
+package "Outbox Writer · Trip Saga Worker" {
+  interface OutboxWriter {
+    +append(event: TripEnded): Unit
+  }
+}
+
+Scheduler --> SagaStepRepository : захват пачки (SKIP LOCKED)
+Scheduler --> SagaStepExecutor : шаги RUNNING
+SagaStepExecutor ..> ClaimedStep : захваченный шаг
+SagaStepExecutor --> StepHandler : 1. одна попытка вне транзакции
+StepHandler <|.. StartStepHandlers
+StepHandler <|.. FinishStepHandlers
+StepHandler <|.. CompensationHandlers
+StepHandler ..> StepOutcome : результат попытки
+StepOutcome <|.. Completed
+StepOutcome <|.. Waiting
+StepOutcome <|.. Failed
+StartStepHandlers --> FleetClient
+StartStepHandlers --> BillingClient
+StartStepHandlers --> CheckClients
+FinishStepHandlers --> FleetClient
+FinishStepHandlers --> CheckClients
+CompensationHandlers --> FleetClient
+CompensationHandlers --> BillingClient
+SagaStepExecutor --> StepCommitter : 2. фиксация исхода
+StepCommitter --> RetryPolicy : Failed → backoff или DEAD
+StepCommitter --> TripStateMachine : допустим ли переход
+StepCommitter --> SagaStepRepository : шаг по владельцу захвата
+StepCommitter --> TripRepository : trip по version, trip_transition, trip_review
+StepCommitter --> OutboxWriter : TripEnded при ENDED
+StepCommitter ..> CommitResult : возвращает
+CommitResult <|.. Committed
+CommitResult <|.. LostClaim
+CommitResult <|.. VersionConflict
+SagaStepRepository ..> SagaStepStatus
+
+note bottom of StepCommitter
+  Граница транзакции — commit():
+  UPDATE saga_step SET status = 'DONE', result = $r,
+    locked_by = NULL, locked_until = NULL
+   WHERE step_id = $id AND status = 'RUNNING'
+     AND locked_by = $worker;          -- 0 строк → LostClaim
+  UPDATE trip SET status = $to, version = version + 1
+   WHERE trip_id = $t AND version = $v; -- 0 строк → VersionConflict
+  INSERT saga_step (следующий шаг); INSERT trip_transition;
+  при ENDED — INSERT outbox_event (TripEnded); COMMIT.
+  LostClaim и VersionConflict — ROLLBACK: результат отбрасывается
+  (вызов идемпотентен), шаг перечитывается.
+  Waiting → WAITING + correlation_key, next_run_at = wakeAt.
+end note
+
+note top of SagaStepExecutor
+  Инвариант: одна строка saga_step — один внешний вызов;
+  следующий шаг появляется только после COMMIT предыдущего,
+  поэтому у поездки исполняется не больше одного шага.
+  Захват живёт 30 с (locked_until); просроченный захват
+  Scheduler возвращает в RETRY через 5 с.
+end note
+
 legend bottom
-  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  UML: прямоугольник — класс, интерфейс либо перечисление; стрелка — использование;
   пунктир с треугольником — реализация интерфейса.
+  Остальные пакеты — соседние компоненты Trip Saga Worker, показаны только
+  используемые типы; методы обработчиков шагов и клиентов опущены (§3.6, §3.7).
+  RetryPolicy: технические ошибки — now() + min(200 мс × 2^attempt, 30 с) × jitter(0,5…1,5),
+  до max_attempts и не позже deadline_at; компенсации — backoff ≤ 5 мин, дедлайн 24 ч;
+  null → DEAD + trip_review STEP_DEAD (приоритет 1) + алерт. Повтор — строка RETRY
+  с next_run_at в Trip DB, поэтому переживает перезапуск пода.
 endlegend
 @enduml

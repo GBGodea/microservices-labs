@@ -11,7 +11,7 @@
 | public | `/api/v1/...` | Мобильное приложение пользователя | API Gateway | JWT пользователя | `POST /api/v1/trips` |
 | admin | `/admin/v1/...` | Операторская консоль | API Gateway | JWT оператора с ролями | `POST /admin/v1/geofence-versions/{versionId}/publish` |
 | internal | `/internal/v1/...` | Контейнеры платформы | Напрямую по внутренней сети; Gateway **не** маршрутизирует | mTLS + сервисная идентичность + allowlist вызывающих | `POST /internal/v1/geo-checks/finish` |
-| webhook | `/webhooks/v1/psp/{provider}` | Платёжный провайдер | API Gateway (отдельный маршрут без JWT) | Подпись провайдера + IP allowlist | `POST /webhooks/v1/psp/acquirer-a` |
+| webhook | `/webhooks/v1/psp/{provider}`, `/webhooks/v1/sms-dlr/{provider}/{pathSecret}` | Платёжный провайдер; SMS-провайдеры (статусы доставки) | API Gateway (отдельный маршрут без JWT) | PSP — верификатор провайдера + IP allowlist; SMS — IP allowlist + секретный сегмент пути | `POST /webhooks/v1/psp/cloudpayments` |
 | служебные | `/.well-known/jwks.json`, `/actuator/health/{liveness,readiness}` | Gateway и сервисы; Kubernetes | Внутренняя сеть | Без аутентификации, только внутри кластера | — |
 
 Правила путей:
@@ -85,9 +85,10 @@
 ### 2.4. Webhook PSP
 
 - `POST /webhooks/v1/psp/{provider}` идёт через Gateway по отдельному маршруту без JWT, с IP allowlist провайдера и лимитом размера тела 64 КБ.
-- Billing API проверяет подпись провайдера по **сырому** телу и метке времени (схема провайдера, например HMAC-SHA256). Допустимое расхождение времени — ±5 мин. Неверная подпись → `401`, тело не сохраняется.
+- Подлинность проверяет верификатор провайдера в Billing API: у CloudPayments — HMAC-SHA256 **сырого** тела в `X-Content-HMAC`/`Content-HMAC` (неверная подпись → `401`, тело не сохраняется); у ЮKassa подписи нет — IP allowlist плюс перечитывание объекта платежа у PSP перед применением исхода. Метки времени в подписи CloudPayments нет, поэтому свежесть по времени не проверяется: от повторов защищает дедупликация inbox ([billing-service.md §3.2.15](services/billing-service.md#3-api)).
 - Дедупликация — по `(provider, providerEventId)` (уникальный ключ webhook-inbox). Ответ `200` отдаётся сразу после надёжной записи в inbox, обработку выполняет Billing Reconciliation Worker. Повтор того же события снова получает `200` без повторной обработки.
 - Содержимое webhook — сигнал, а не источник истины для денег. Спорный или неожиданный статус подтверждается запросом к API PSP; подробности в [billing-service.md](services/billing-service.md#3-api).
+- Второй webhook-маршрут — `POST /webhooks/v1/sms-dlr/{provider}/{pathSecret}` (статусы доставки SMS в User API). Подписи у SMS-провайдеров нет, поэтому защищают IP allowlist на Gateway и секретный сегмент пути; обработка идемпотентна по `(provider, provider_message_id)` ([user-service.md §3.2.12](services/user-service.md#3-api)).
 
 ## 3. Заголовки
 
@@ -155,7 +156,7 @@ Gateway удаляет из входящих запросов заголовки
 | Перечисления | UPPER_SNAKE_CASE | `"ALLOWED_WITH_VIOLATION"` |
 | Имена полей | camelCase | `finishOperationId` |
 | Телефон | E.164 | `"+79991234567"` |
-| Хеши, подписи | SHA-256 в ответах и событиях — hex в нижнем регистре (64 символа, например поле `sha256` фото) или с префиксом `sha256:`. Base64 — только там, где его требует внешний протокол: заголовок `x-amz-checksum-sha256` presigned-загрузки в объектное хранилище; поэтому клиент передаёт в `POST /api/v1/photos/upload-sessions` поле `sha256Base64`, которое Photo API подставляет в этот заголовок. Подписи — base64url без `=` | `"sha256": "10006e34…"`, `"sha256:9f2c…"` |
+| Хеши, подписи | SHA-256 в ответах и событиях — hex в нижнем регистре (64 символа, например поле `sha256` фото) или с префиксом `sha256:`. Base64 — только там, где его требует внешний протокол: подписанный заголовок `Content-MD5` presigned-загрузки в объектное хранилище ([ADR-004](adr/ADR-004-external-providers.md)); поэтому клиент передаёт в `POST /api/v1/photos/upload-sessions` поле `md5Base64`, которое Photo API подставляет в этот заголовок, и `sha256Base64` для дедупа (SHA-256 пересчитывает Photo Processing Worker). Подписи — base64url без `=` | `"sha256": "10006e34…"`, `"sha256:9f2c…"` |
 | `null` и отсутствие поля | В ответе поля, допускающие `null` (`...\|null` в контракте), возвращаются явно. В PATCH (JSON Merge Patch) отсутствие поля — «не менять», `null` — «очистить» | — |
 | Коллекции | Пустой массив, никогда не `null` | `"flags": []` |
 
@@ -350,6 +351,7 @@ Trip API сохраняет результат команды в одной тр
 | Прочие `/api/v1/**` | пользователь | 20 / с | Общий пул |
 | `/admin/v1/**` | оператор | 20 / с чтение, 5 / с изменения | Ошибки скриптов и автоматизации |
 | `/webhooks/v1/psp/**` | IP провайдера | 200 / с | Защита Billing API при массовой доставке |
+| `/webhooks/v1/sms-dlr/**` | IP провайдера | 50 / с | Защита User API; в пике ≈ 5 статусов доставки/с ([user-service.md §3.2.12](services/user-service.md#3-api)) |
 
 При пике ≈ 100 тыс. поездок/ч (A1, условно) это ≈ 30 стартов/с на всю систему; пользовательские лимиты на порядки выше нормального поведения и отсекают только автоматизацию.
 
@@ -427,7 +429,8 @@ Gateway также ограничивает размер тела: JSON — 1 М
 | `POST`, `GET /api/v1/trips`; `GET /api/v1/trips/{tripId}`; `POST /api/v1/trips/{tripId}/finish`; `GET /api/v1/trips/{tripId}/operations/{operationId}` | Trip API | public | JWT пользователя | поездки | [trip](services/trip-service.md#3-api) |
 | `GET /api/v1/tariffs` | Pricing API | public | JWT пользователя | общий | [pricing](services/pricing-service.md#3-api) |
 | `GET`, `POST /api/v1/payment-methods`; `PATCH`, `DELETE /api/v1/payment-methods/{paymentMethodId}`; `GET /api/v1/payments`, `GET /api/v1/payments/{paymentId}`; `GET /api/v1/debts`, `POST /api/v1/debts/payments`; `GET /api/v1/fines`, `GET /api/v1/fines/{fineId}`, `POST /api/v1/fines/{fineId}/appeals` | Billing API | public | JWT пользователя | платежи | [billing](services/billing-service.md#3-api) |
-| `POST /webhooks/v1/psp/{provider}` | Billing API | webhook | подпись PSP + IP allowlist | webhook | [billing](services/billing-service.md#3-api) |
+| `POST /webhooks/v1/psp/{provider}` | Billing API | webhook | верификатор PSP + IP allowlist | webhook | [billing](services/billing-service.md#3-api) |
+| `POST /webhooks/v1/sms-dlr/{provider}/{pathSecret}` | User API | webhook | IP allowlist + секрет пути | webhook | [user](services/user-service.md#3-api) |
 | `POST /api/v1/photos/upload-sessions`, `POST /api/v1/photos/{photoId}/complete`, `GET /api/v1/photos/{photoId}`, `POST /api/v1/photos/{photoId}/view-url` | Photo API | public | JWT пользователя | общий | [photo](services/photo-service.md#3-api) |
 | `GET /admin/v1/users`, `GET /admin/v1/users/{userId}`, `POST /admin/v1/users/{userId}/blocks`, `DELETE /admin/v1/users/{userId}/blocks/{blockId}`, `POST /admin/v1/users/{userId}/sessions/revocations` | User API | admin | JWT оператора | admin | [user](services/user-service.md#3-api) |
 | `POST`, `GET /admin/v1/scooters`; `GET /admin/v1/scooters/{scooterId}`; `PATCH /admin/v1/scooters/{scooterId}/maintenance`; `POST /admin/v1/scooters/{scooterId}/commands`; `POST /admin/v1/leases/{leaseId}/force-release`; `GET /admin/v1/damage-reports`, `PATCH /admin/v1/damage-reports/{reportId}` | Fleet API | admin | JWT оператора | admin | [fleet](services/fleet-service.md#3-api) |

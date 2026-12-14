@@ -9,7 +9,7 @@ ContainerQueue(kafka, "Доменные события", "Apache Kafka", "billin
 Container_Boundary(user_worker, "User Worker") {
   Component(pay_consumer, "PaymentStatusConsumer", "Spring Kafka, group user-worker", "PaymentStatusChanged -> outstandingDebtMinor, debtVersion")
   Component(fine_consumer, "FineConsumer", "Spring Kafka, group user-worker", "FineIssued, FineStatusChanged")
-  Component(error_handler, "RetryAndDlqHandler", "DefaultErrorHandler", "Временные ошибки (БД): пауза партиции, повтор на месте 1 с -> 60 с, без DLQ; постоянные (схема, десериализация, неизвестный userId) -> сразу .dlq.user-worker")
+  Component(error_handler, "RetryAndDlqHandler", "DefaultErrorHandler", "Временные ошибки (БД): пауза партиции, повтор на месте 1 с -> 60 с, без DLQ; постоянные (схема, десериализация, неизвестный userId) -> сразу <topic>.dlq.user-worker")
   Component(inbox, "InboxDeduplicator", "Kotlin", "INSERT inbox_message ON CONFLICT DO NOTHING")
   Component(fin_projection, "FinancialProjectionUpdater", "Kotlin", "Долг по debtVersion, штрафы по aggregateVersion; старые события игнорируются")
   Component(access_recalc, "AccessRecalculator", "Kotlin, общая AccessPolicy", "Пересчёт статуса из полного состояния под FOR UPDATE; accessVersion + 1")

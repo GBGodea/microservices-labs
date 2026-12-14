@@ -1,0 +1,161 @@
+@startuml c4-settlement-processor
+title C4 — уровень 4: код компонента SettlementProcessor
+skinparam classAttributeIconSize 0
+hide empty members
+top to bottom direction
+
+package "SettlementProcessor · Billing Settlement Worker · проект Kotlin" {
+  class SettlementProcessor {
+    +process(job: BillingJob): JobResult
+    -auditSnapshot(s: TripSettlement): Unit
+    -price(s: TripSettlement): TripSettlement
+    -execute(s: TripSettlement, step: CaptureStep): OperationStatus
+    -finish(s: TripSettlement, declineCode: DeclineCode?): Unit
+  }
+
+  class TripSettlement <<data class>> {
+    tripId: UUID
+    userId: UUID
+    authorizationId: UUID?
+    stage: SettlementStage
+    tariffSnapshot: TariffSnapshot?
+    snapshotHash: String
+    startedAt: Instant
+    endedAt: Instant
+    finishRequestedAt: Instant
+    totalMinor: Long?
+    currency: String?
+    paymentId: UUID?
+    nextChargeSeq: Short
+    version: Long
+  }
+}
+
+package "CapturePlanner · Billing Settlement Worker" {
+  class CapturePlanner {
+    +plan(hold: AuthorizationView?, total: Money): List<CaptureStep>
+  }
+
+  interface CaptureStep <<sealed interface>>
+
+  class CaptureHold <<data class>> {
+    amount: Money
+    idempotencyKey = "{tripId}:capture:1"
+  }
+
+  class ChargeCard <<data class>> {
+    amount: Money
+    paymentMethodId: UUID
+    operationSeq: Short
+    idempotencyKey = "{tripId}:charge:{seq}"
+  }
+
+  class VoidHold <<data object>>
+}
+
+package "DunningPolicy · Billing Settlement Worker" {
+  class DunningPolicy {
+    +classify(declineCode: DeclineCode?): DeclineClass
+    +nextStatus(cls: DeclineClass, attemptCount: Int): PaymentStatus
+    +nextRetryAt(status: PaymentStatus, attemptCount: Int, now: Instant): Instant?
+  }
+}
+
+package "Pricing Client · Billing Settlement Worker" {
+  interface PricingClient {
+    +signingKey(kid: String): PublicKey?
+    +calculate(s: TripSettlement): PriceCalculation
+  }
+}
+
+package "PSP Client (ACL) · Billing Settlement Worker" {
+  interface PspClient {
+    +capture(key: String, authorizationId: UUID, amount: Money): PspResult
+    +charge(key: String, paymentMethodId: UUID, amount: Money): PspResult
+    +void(key: String, authorizationId: UUID): PspResult
+  }
+}
+
+package "Repositories · Billing Settlement Worker" {
+  interface SettlementRepository {
+    +markPriced(s: TripSettlement, calc: PriceCalculation): Boolean
+    +allocateChargeSeq(tripId: UUID): Short
+    +insertOperation(key: OperationKey, amount: Money): Boolean
+    +completeOperation(key: OperationKey, result: PspResult): Boolean
+    +applyPaymentStatus(paymentId: UUID, status: PaymentStatus, version: Long): Boolean
+  }
+}
+
+package "Ledger & Outbox Writer · Billing Settlement Worker" {
+  interface LedgerOutboxWriter {
+    +post(txType: LedgerTxType, entries: List<LedgerEntry>): UUID
+    +paymentStatusChanged(payment: Payment, debtVersion: Long): Unit
+  }
+}
+
+SettlementProcessor ..> TripSettlement : читает и продвигает stage
+SettlementProcessor --> PricingClient : 1. аудит подписи, цена
+SettlementProcessor --> CapturePlanner : 2. план (hold H, итог T)
+CapturePlanner ..> CaptureStep : строит план
+CaptureStep <|.. CaptureHold
+CaptureStep <|.. ChargeCard
+CaptureStep <|.. VoidHold
+SettlementProcessor --> SettlementRepository : 3. REQUESTED до вызова; 5. исход
+SettlementProcessor --> PspClient : 4. вызов PSP вне транзакции
+SettlementProcessor --> DunningPolicy : 6. отказ → Dunning
+SettlementProcessor --> LedgerOutboxWriter : 7. проводки + PaymentStatusChanged
+PricingClient -[hidden]down- SettlementRepository
+PspClient -[hidden]down- DunningPolicy
+CaptureStep -[hidden]right- PricingClient
+
+note left of SettlementProcessor
+  Stage: RECEIVED → PRICED → SETTLING → SETTLED / DEBT / MANUAL_REVIEW.
+  Аудит: snapshotHash = SHA-256(JCS(snapshot)),
+  JWS-подпись по kid из signing-keys.
+  calculate: billableUntil = finishRequestedAt.
+  price(): одна транзакция — markPriced
+  (WHERE stage = 'RECEIVED'), payment TRIP_CHARGE
+  PENDING, Dr USER_RECEIVABLE / Cr REVENUE_TRIPS,
+  PaymentStatusChanged(PENDING),
+  tariff_snapshot := NULL (хеш остаётся).
+  422 Pricing или несовпадение подписи / хеша →
+  задание DEAD, алерт FINANCE.
+end note
+
+note bottom of SettlementRepository
+  Сетевые вызовы — только вне транзакции БД.
+  До вызова PSP закоммичена строка payment_operation
+  REQUESTED, PK (trip_id, operation_type, operation_seq).
+  completeOperation: UPDATE ... WHERE status IN
+  ('REQUESTED','UNKNOWN') в одной транзакции с payment,
+  Dr PSP_CLEARING / Cr USER_RECEIVABLE и outbox.
+  0 строк — исход уже записан webhook или сверкой.
+  Тайм-аут → UNKNOWN: вслепую не повторяется,
+  исход устанавливает Reconciliation Worker.
+  allocateChargeSeq: next_charge_seq под FOR UPDATE.
+end note
+
+note bottom of DunningPolicy
+  SOFT (INSUFFICIENT_FUNDS, LIMIT_EXCEEDED,
+  DO_NOT_HONOR) → RETRYING: +1 ч, +6 ч.
+  HARD (CARD_EXPIRED, CARD_BLOCKED,
+  FRAUD_SUSPECTED, AUTHENTICATION_REQUIRED)
+  или исчерпание мягких повторов → DEBT:
+  outstanding_minor и outstanding_debt_minor
+  растут в той же транзакции, debt_version + 1.
+  В DEBT: +24 ч, +72 ч, +7 сут, +14 сут,
+  не более 6 попыток.
+  TECHNICAL — не отказ: платёж остаётся
+  PENDING, задание откладывается.
+end note
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Остальные пакеты — соседние компоненты Billing Settlement Worker,
+  показаны только используемые типы.
+  План CapturePlanner: 0 < T ≤ H → CaptureHold(T);
+  T > H → CaptureHold(H) + ChargeCard(T − H); T = 0 → VoidHold;
+  hold недоступен → ChargeCard(T) по карте по умолчанию.
+endlegend
+@enduml

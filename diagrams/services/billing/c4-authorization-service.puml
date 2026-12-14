@@ -1,0 +1,144 @@
+@startuml c4-authorization-service
+title C4 — уровень 4: код компонента AuthorizationService
+skinparam classAttributeIconSize 0
+hide empty members
+top to bottom direction
+
+package "AuthorizationService · Billing API · проект Kotlin" {
+  class AuthorizationService {
+    +authorize(cmd: AuthorizeCommand): AuthorizationView
+    +cancel(authorizationId: UUID, reason: CancelReason): AuthorizationView
+    -openAttempt(cmd: AuthorizeCommand): AuthorizationView
+    -recordResult(view: AuthorizationView, result: PspAuthorizeResult): AuthorizationView
+  }
+
+  class AuthorizeCommand <<data class>> {
+    operationKey: String
+    tripId: UUID
+    userId: UUID
+    amount: Money
+    paymentMethodId: UUID?
+  }
+
+  class AuthorizationView <<data class>> {
+    authorizationId: UUID
+    tripId: UUID
+    status: AuthorizationStatus
+    declineCode: DeclineCode?
+    amount: Money
+    paymentMethodId: UUID?
+    holdExpiresAt: Instant?
+    version: Long
+  }
+
+  class AuthorizationPreconditions {
+    +check(cmd: AuthorizeCommand): DeclineCode?
+  }
+
+  enum AuthorizationErrorCode {
+    VALIDATION_FAILED(400)
+    PAYMENT_METHOD_NOT_FOUND(404)
+    AUTHORIZATION_NOT_FOUND(404)
+    AUTHORIZATION_IN_PROGRESS(409)
+    AUTHORIZATION_NOT_CANCELLABLE(409)
+    IDEMPOTENCY_KEY_REUSED(422)
+    DEPENDENCY_UNAVAILABLE(503)
+    httpStatus: Int
+  }
+}
+
+package "PSP Client (ACL) · Billing API" {
+  interface PspClient {
+    +authorize(operationRef: String, cmd: AuthorizeCommand): PspAuthorizeResult
+    +void(operationRef: String, pspAuthorizationId: String): PspVoidResult
+  }
+
+  interface PspAuthorizeResult <<sealed interface>>
+
+  class Authorized <<data class>> {
+    pspAuthorizationId: String
+    holdExpiresAt: Instant
+  }
+
+  class Declined <<data class>> {
+    declineCode: DeclineCode
+  }
+
+  class Unknown <<data class>> {
+    cause: String
+  }
+
+  class NotExecuted <<data object>>
+
+  interface PspVoidResult <<sealed interface>>
+
+  class Voided <<data object>>
+}
+
+package "Repositories · Billing API" {
+  interface AuthorizationRepository {
+    +insertOperation(cmd: AuthorizeCommand): Boolean
+    +insertRequested(cmd: AuthorizeCommand, inFlightUntil: Instant): AuthorizationView
+    +findByTrip(tripId: UUID): AuthorizationView?
+    +findById(authorizationId: UUID): AuthorizationView?
+    +complete(view: AuthorizationView, result: PspAuthorizeResult): AuthorizationView?
+    +requestCancel(view: AuthorizationView, reason: CancelReason): AuthorizationView?
+  }
+}
+
+AuthorizationService ..> AuthorizeCommand : принимает
+AuthorizationService ..> AuthorizationView : возвращает 201 / 200
+AuthorizationService --> AuthorizationPreconditions : долг, активная карта
+AuthorizationService --> AuthorizationRepository : транзакции 1 и 2
+AuthorizationService --> PspClient : вызов вне транзакции
+PspClient ..> PspAuthorizeResult : переводит ответ PSP
+PspAuthorizeResult <|.. Authorized
+PspAuthorizeResult <|.. Declined
+PspAuthorizeResult <|.. Unknown
+PspAuthorizeResult <|.. NotExecuted
+PspClient ..> PspVoidResult : void → исход
+PspVoidResult <|.. Voided
+PspVoidResult <|.. Unknown
+PspVoidResult <|.. NotExecuted
+AuthorizationService ..> AuthorizationErrorCode : отказ 4xx / 503
+
+note bottom of AuthorizationRepository
+  authorize() не транзакционный: две короткие
+  транзакции вокруг вызова PSP.
+  Транзакция 1 (openAttempt): INSERT payment_operation
+  (trip_id, 'AUTHORIZE', 1) ON CONFLICT DO NOTHING.
+  Конфликт — повтор: другое тело →
+  422 IDEMPOTENCY_KEY_REUSED; in_flight_until > now() →
+  409 AUTHORIZATION_IN_PROGRESS; иначе текущее состояние.
+  Новая строка → payment_authorization REQUESTED,
+  in_flight_until = now() + 5 с; отказ локальной проверки →
+  DECLINED без вызова PSP. Коммит.
+  PSP (CloudPayments, tokens/auth): InvoiceId = {tripId}:authorize,
+  X-Request-ID = {tripId}:authorize:{sendAttempt}, тайм-аут 3 с.
+  Ключ провайдера из operationRef формирует адаптер PspClient.
+  Транзакция 2 (recordResult): complete() — условный
+  переход по version, исход по PspAuthorizeResult.
+end note
+
+note bottom of PspAuthorizeResult
+  Authorized → AUTHORIZED (+ hold_expires_at,
+  next_check_at = created_at + 2 ч);
+  при cancel_requested_at → CANCEL_PENDING.
+  Declined → DECLINED + declineCode.
+  Unknown (тайм-аут, обрыв, 5xx после отправки) →
+  операция UNKNOWN, авторизация
+  PENDING_RECONCILIATION, а не DECLINED.
+  NotExecuted (circuit breaker открыт, квота
+  исчерпана) → операция NOT_EXECUTED,
+  503 DEPENDENCY_UNAVAILABLE; повтор
+  с тем же operationKey безопасен.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты PSP Client (ACL) и Repositories — соседние компоненты Billing API,
+  показаны только используемые типы. Hold проводок не создаёт, поэтому
+  Ledger & Outbox Writer здесь не участвует.
+endlegend
+@enduml

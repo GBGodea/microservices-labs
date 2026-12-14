@@ -1,0 +1,131 @@
+@startuml c4-token-service
+!pragma layout smetana
+title C4 — уровень 4: код компонента TokenService
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "TokenService · User API · проект Kotlin" {
+  class TokenService {
+    +openSession(userId: UUID, authTime: Instant, deviceHash: ByteArray?, supersededSessionId: UUID?): TokenPair
+    +refresh(rawToken: String, now: Instant): TokenPair
+    +revoke(sessionId: UUID, reason: RevokeReason): Unit
+    +revokeAll(userId: UUID, reason: RevokeReason): Int
+  }
+
+  class RefreshTokenCodec {
+    -refreshMacKey: SecretKey
+    +parse(raw: String): RefreshToken?
+    +verifyTag(token: RefreshToken): Boolean
+    +next(sessionId: UUID, generation: Long): RefreshToken
+    +sha256(token: RefreshToken): ByteArray
+  }
+
+  class RefreshToken <<data class>> {
+    sessionId: UUID
+    generation: Long
+    nonce: ByteArray
+    tag: ByteArray
+    +encode(): String
+  }
+
+  class RefreshRotationPolicy {
+    graceWindow: Duration = 30.seconds
+    +decide(session: UserSession?, token: RefreshToken, tokenHash: ByteArray, now: Instant): RotationDecision
+  }
+
+  interface RotationDecision <<sealed interface>>
+
+  class Rotate <<data class>> {
+    graceReplay: Boolean
+  }
+
+  class ReuseDetected <<data object>>
+
+  class Rejected <<data class>> {
+    code: String
+    alert: Boolean
+  }
+
+  class UserSession <<data class>> {
+    sessionId: UUID
+    userId: UUID
+    status: SessionStatus
+    refreshGeneration: Long
+    refreshHash: ByteArray
+    prevRefreshHash: ByteArray?
+    rotatedAt: Instant?
+    authTime: Instant
+    expiresAt: Instant
+    absoluteExpiresAt: Instant
+    +rotated(newHash: ByteArray, now: Instant): UserSession
+  }
+
+  class AccessTokenIssuer {
+    accessTtl: Duration = 10.minutes
+    +issue(session: UserSession, now: Instant): String
+  }
+
+  note bottom of TokenService
+    Tag проверяется до обращения к БД: подделка
+    не трогает сессию (REFRESH_TOKEN_INVALID).
+    Дальше одна транзакция: SELECT ... FROM user_session
+    WHERE session_id = $1 FOR UPDATE, решение политики,
+    UPDATE ротации или REVOKED + auth_audit_event.
+    Параллельные refresh одной сессии сериализуются
+    блокировкой строки. В БД хранится только SHA-256.
+  end note
+
+  note bottom of RefreshRotationPolicy
+    Rotate: generation = текущему и хеш = refresh_hash;
+    graceReplay: generation − 1, хеш = prev_refresh_hash,
+    now − rotated_at ≤ 30 с (один повтор).
+    ReuseDetected: старое поколение вне окна или чужой хеш
+    → REVOKED, REUSE_DETECTED, 401 REFRESH_TOKEN_REUSED.
+    Rejected: сессии нет, REVOKED, истекла или generation
+    больше текущего (alert) → 401 REFRESH_TOKEN_INVALID.
+  end note
+
+  note bottom of UserSession
+    rotated(): generation + 1, prev_refresh_hash = refresh_hash,
+    rotated_at = now,
+    expires_at = LEAST(now + 30 d, absolute_expires_at).
+  end note
+}
+
+package "Repositories · User API" {
+  interface SessionRepository {
+    +findForUpdate(sessionId: UUID): UserSession?
+    +insert(session: UserSession): Unit
+    +saveRotation(session: UserSession): Unit
+    +revoke(sessionId: UUID, reason: RevokeReason): Unit
+    +revokeAllActive(userId: UUID, reason: RevokeReason): Int
+  }
+}
+
+package "SigningKeyProvider · User API" {
+  interface SigningKeyProvider {
+    +sign(claims: JWTClaimsSet): String
+  }
+}
+
+TokenService --> RefreshTokenCodec : разбирает, проверяет tag, выпускает токен
+RefreshTokenCodec ..> RefreshToken : rt1.sessionId.generation.nonce.tag
+TokenService --> SessionRepository : блокирует и меняет user_session
+SessionRepository ..> UserSession : строка user_session
+TokenService --> RefreshRotationPolicy : решает исход refresh
+RefreshRotationPolicy ..> RotationDecision : возвращает решение
+RotationDecision <|.. Rotate
+RotationDecision <|.. ReuseDetected
+RotationDecision <|.. Rejected
+TokenService --> AccessTokenIssuer : собирает JWT
+AccessTokenIssuer --> SigningKeyProvider : подпись ES256 ключом ACTIVE
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир — зависимость (создаёт или возвращает);
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Repositories и SigningKeyProvider — соседние компоненты User API,
+  показаны только используемые типы.
+endlegend
+@enduml

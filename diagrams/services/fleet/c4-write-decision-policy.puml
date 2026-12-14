@@ -1,0 +1,119 @@
+@startuml c4-write-decision-policy
+!pragma layout smetana
+title C4 — уровень 4: код компонента Write Decision Policy
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "Write Decision Policy · Fleet Event Worker · проект Kotlin" {
+  class WriteDecisionPolicy {
+    +submit(window: CoalescedWindow): Unit
+    ~decide(c: MeasurementCandidate, last: PersistedMeasurement?): WriteDecision
+    -displacementM(c: MeasurementCandidate, last: PersistedMeasurement): Double
+  }
+
+  class CoalescedWindow <<data class>> {
+    partition: Int
+    candidates: List<MeasurementCandidate>
+  }
+
+  class MeasurementCandidate <<data class>> {
+    scooterId: UUID
+    measurementId: UUID
+    seq: Long
+    lat: BigDecimal
+    lon: BigDecimal
+    batteryPercent: Int
+    lockState: LockState
+    measuredAt: Instant
+    receivedAt: Instant
+    signature: Signature
+  }
+
+  class WriteThresholds <<data class>> {
+    minDisplacementM: Double = 5.0
+    maxSilence: Duration = 15s
+    batteryDeltaPp: Int = 5
+    batteryLowOnPercent: Int = 15
+    batteryRecoveredPercent: Int = 20
+  }
+
+  interface WriteDecision <<sealed interface>>
+
+  class Write <<data class>> {
+    reason: WriteReason
+  }
+
+  class Skip <<data object>>
+
+  note right of WriteThresholds
+    Skip, только если выполнено всё:
+    lockState не изменился; заряд не пересёк 15 % или 20 %
+    и изменился меньше чем на 5 п. п.; смещение < 5 м;
+    с writtenAt прошло < 15 с. Нет записи в кеше -> Write.
+  end note
+
+  note bottom of WriteDecisionPolicy
+    Политика без транзакции и без SQL: только сокращает число строк.
+    Защиту от отката даёт сам UPSERT: WHERE (measured_at, seq) новее (§4.4.7).
+    Граница транзакции — upsert(): одна транзакция на батч, пачки по 1000,
+    SET LOCAL synchronous_commit = local; offset коммитится после COMMIT.
+    Кеш обновляется (putAll) только после COMMIT, иначе откат батча
+    оставил бы в кеше незаписанное значение и следующие измерения ушли бы в Skip.
+  end note
+}
+
+package "Last Persisted Cache · Fleet Event Worker" {
+  interface LastPersistedCache {
+    +get(scooterId: UUID): PersistedMeasurement?
+    +putAll(rows: List<MeasurementCandidate>): Unit
+  }
+
+  class PersistedMeasurement <<data class>> {
+    lat: BigDecimal
+    lon: BigDecimal
+    batteryPercent: Int
+    lockState: LockState
+    measuredAt: Instant
+    seq: Long
+    writtenAt: Instant
+  }
+}
+
+package "Batch Upsert Writer · Fleet Event Worker" {
+  interface BatchUpsertWriter {
+    +upsert(rows: List<MeasurementCandidate>): Unit
+  }
+}
+
+package "Availability Transition Handler · Fleet Event Worker" {
+  interface AvailabilityTransitionHandler {
+    +onMeasurements(signals: List<AvailabilitySignal>): Unit
+  }
+
+  class AvailabilitySignal <<data class>> {
+    scooterId: UUID
+    batteryPercent: Int
+    measuredAt: Instant
+  }
+}
+
+WriteDecisionPolicy ..> CoalescedWindow : последнее измерение на scooterId за ~1 с
+CoalescedWindow ..> MeasurementCandidate
+WriteDecisionPolicy --> LastPersistedCache : get() — сравнить; putAll() после COMMIT upsert()
+LastPersistedCache ..> PersistedMeasurement
+WriteDecisionPolicy --> WriteThresholds : пороги
+WriteDecisionPolicy ..> WriteDecision : по каждому кандидату
+WriteDecision <|.. Write
+WriteDecision <|.. Skip
+WriteDecisionPolicy --> BatchUpsertWriter : только Write
+WriteDecisionPolicy --> AvailabilityTransitionHandler : все кандидаты, в том числе Skip
+AvailabilityTransitionHandler ..> AvailabilitySignal
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Last Persisted Cache, Batch Upsert Writer и Availability Transition Handler —
+  соседние компоненты Fleet Event Worker, показаны только используемые типы.
+endlegend
+@enduml
