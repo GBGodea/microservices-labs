@@ -1,8 +1,8 @@
 # Photo Service
 
 **Bounded context:** Фотофиксация / Photo Evidence (поддерживающий).
-**Команда-владелец:** команда аренды (Rental) — та же, что ведёт Trip: правила фотофиксации входят в сценарий завершения поездки ([lab-01 §9](../lab-01.md#9-команды-и-переход-от-монолита)).
-**Контейнеры:** Photo API, Photo Processing Worker. **Хранилища:** Photo DB (PostgreSQL), Photo Object Storage (S3-совместимое, регион РФ).
+**Команда-владелец:** команда аренды (Rental) — та же, что ведёт Trip: правила фотофиксации входят в сценарий завершения поездки ([lab-01 §9](../lab-01.md#10-команды-и-переход-от-монолита)).
+**Контейнеры:** Photo API, Photo Processing Worker. **Хранилища:** Photo DB (PostgreSQL), Photo Object Storage (S3-совместимое, регион РФ: Yandex Object Storage, запасной вариант — Cloud.ru Evolution Object Storage; [ADR-004](../adr/ADR-004-external-providers.md)).
 **Ссылки:** [каталог сервисов](../service-catalog.md#9-photo-service) · [конвенции API](../api-conventions.md) · [хранение данных](../data-storage.md) · [ADR-003](../adr/ADR-003-photo-evidence.md) · [завершение поездки, lab-01 §5.3](../lab-01.md#53-завершение-и-оплата).
 
 **Ответственность.** Фото как доказательство: сессии загрузки и presigned URL; проверка целостности и формата; превью без EXIF/GPS; точный дедуп (SHA-256) и выявление повторного использования (pHash); оценка качества; публикация статуса проверки; ретенция, удержания для споров (штраф, обжалование, legal hold), удаление по сроку и по удалению аккаунта; аудит просмотров.
@@ -16,6 +16,16 @@
 - не раздаёт изображения публично (нет CDN и публичных ссылок);
 - не пропускает бинарные данные через Gateway или свои pod на загрузке.
 
+### Сильные стороны сервиса
+
+| Сильная сторона | Чем обеспечена |
+| --- | --- |
+| Завершение поездки не зависит от фото | Trip получает только `photoId`, статус приходит асинхронно; при любом отказе Photo поездка завершается с `photoSkipReason` ([§5.2](#52-отказы-и-деградация)) |
+| Бинарный поток не нагружает сервисы | Presigned PUT напрямую в объектное хранилище: проектные 250 фото/с ≈ 0,8 Гбит/с идут мимо Gateway и pod; на пути пользователя у Photo API один сетевой вызов к хранилищу — HEAD |
+| Фото пригодно как доказательство | Неизменяемый оригинал (Object Lock, закреплённый `versionId`), SHA-256 и pHash для дедупа и выявления повторного использования, удержания для споров |
+| Тяжёлая обработка изолирована | Декодирование, превью и ONNX — в отдельном worker на выделенном CPU-пуле; «ядовитый» файл после 3 падений получает `REJECTED / CORRUPTED`, saga поездки не затрагивается |
+| ПДн защищены и остаются в РФ | Превью без EXIF/GPS, SSE-KMS, хранилище и ключи в регионе РФ, аудит просмотров, удаление по сроку и по удалению аккаунта ([§4.11](#411-безопасность-и-пдн)) |
+
 ### Почему отдельный сервис, а не часть Trip или Fleet
 
 1. **Три потребителя, свой язык.** Фото нужно Rental (парковка), Fleet & IoT (повреждения) и Billing (обжалование штрафа). У контекста свои понятия: назначение (`purpose`), субъект, удержание, ретенция, целостность доказательства. Внутри Trip фото повреждений и обжалований были бы чужеродны. Внутри Fleet — фото парковки и штрафов.
@@ -24,7 +34,7 @@
 4. **Завершение поездки не зависит от фото.** Trip получает только `photoId`. Статус приходит асинхронно (`photo.status.v1`), поэтому отказ Photo Service не блокирует завершение ([lab-01 §6](../lab-01.md#6-нагрузка-масштабирование-и-доступность)).
 5. **Свой темп изменений.** Пороги pHash и качества, модель детектора, форматы (HEIC) меняются без релиза Trip.
 
-Цена решения: ещё один сервис и БД; согласованность между фото и поездкой достигается в конечном счёте; внутренний вызов `GET /internal/v1/photos/{photoId}` на сверке. Операционно её смягчает общий владелец Trip и Photo.
+Принятый компромисс: ещё один сервис и БД, согласованность фото и поездки в конечном счёте и внутренний вызов `GET /internal/v1/photos/{photoId}` на сверке. Операционно его смягчает общий владелец Trip и Photo.
 
 **Context Map.** Photo Evidence (U) → Rental, Fleet & IoT, Billing (D): Open Host Service и Published Language — сессии загрузки, `photo.status.v1`, внутренний GET. Billing (U) → Photo Evidence (D): `billing.fine.v1` ставит и снимает удержания. User Management (U) → Photo Evidence (D): `UserAccessChanged(DELETED)` запускает удаление. В обоих входящих направлениях Photo — conformist ([lab-01 §3](../lab-01.md#3-context-map)).
 
@@ -32,9 +42,9 @@
 
 Диаграмма завершения с фото — [trip-finish-sequence](../../diagrams/rendered/trip-finish-sequence.svg).
 
-1. **Сессия.** Приложение вызывает `POST /api/v1/photos/upload-sessions`. Photo API проверяет назначение, права и лимиты. Строка `photo` (`PENDING_UPLOAD`) и задание `CHECK_UPLOAD` фиксируются в БД **до** выдачи URL. Затем Photo API локально подписывает presigned PUT (TTL 10 мин). Подписаны `Content-Type`, `Content-Length`, `x-amz-checksum-sha256` и `If-None-Match: *`.
-2. **Загрузка.** Приложение делает PUT напрямую в `scooter-photos-originals`, мимо Gateway и сервисов. Хранилище само проверяет длину и SHA-256. `If-None-Match: *` запрещает перезаписать уже загруженный объект.
-3. **Подтверждение.** Приложение вызывает `POST /api/v1/photos/{photoId}/complete`. Photo API делает HEAD объекта (размер, checksum, versionId). В одной транзакции фото переходит в `UPLOADED`, а `CHECK_UPLOAD` заменяется заданием `PROCESS`.
+1. **Сессия.** Приложение вызывает `POST /api/v1/photos/upload-sessions`. Photo API проверяет назначение, права и лимиты. Строка `photo` (`PENDING_UPLOAD`) и задание `CHECK_UPLOAD` фиксируются в БД **до** выдачи URL. Затем Photo API локально подписывает presigned PUT (TTL 10 мин). Подписаны `Content-Type`, `Content-Length`, `Content-MD5` и `If-None-Match: *`. Заголовок `x-amz-checksum-sha256` не подписывается: у Yandex Object Storage он в описании PutObject не документирован (§4.3.1).
+2. **Загрузка.** Приложение делает PUT напрямую в `scooter-photos-originals`, мимо Gateway и сервисов. Хранилище само проверяет длину и MD5 содержимого, SHA-256 проверяет worker (шаг 6). `If-None-Match: *` запрещает перезаписать уже загруженный объект.
+3. **Подтверждение.** Приложение вызывает `POST /api/v1/photos/{photoId}/complete`. Photo API делает HEAD объекта (размер, versionId). В одной транзакции фото переходит в `UPLOADED`, а `CHECK_UPLOAD` заменяется заданием `PROCESS`.
 4. **Завершение поездки.** `POST /api/v1/trips/{tripId}/finish {parkingPhotoId}` не ждёт проверки. Если загрузка не удалась, клиент передаёт `photoSkipReason=PHOTO_SERVICE_UNAVAILABLE`. Если PUT прошёл, а `complete` нет, клиент всё равно передаёт `parkingPhotoId`: «забытый» complete подберёт сверка.
 5. **Сверка «забытого» complete.** Worker выполняет `CHECK_UPLOAD`: HEAD через 2, 5, 10 и 15 мин. Если объект найден, фото переводится в `UPLOADED` и ставится `PROCESS`. Если объекта нет и TTL + 5 мин истекли — `EXPIRED`.
 6. **Проверка.** Photo Processing Worker забирает `PROCESS` из очереди в Photo DB (`FOR UPDATE SKIP LOCKED`). Шаги: целостность и формат → декодирование → превью без EXIF/GPS → SHA-256 и pHash → качество → опциональный ONNX-детектор. Затем одна транзакция: итоговый статус, `photo_phash`, `outbox_event`, удаление задания.
@@ -71,7 +81,7 @@ PENDING_UPLOAD ──complete / CHECK_UPLOAD──▶ UPLOADED ──claim──
 | Photo API | Kotlin, Spring Boot, AWS SDK v2 (S3Presigner) | Сессии загрузки, presigned PUT/GET, `complete` (HEAD), метаданные, внутренний GET, admin: поиск, просмотр с причиной, удержания, удаление | Pod без состояния; HPA по CPU 60 % и RPS на pod | 3 (по одной на AZ) |
 | Photo Processing Worker | Kotlin, Spring Boot, libvips + libheif, ONNX Runtime (CPU) | Очередь заданий: проверка, превью, дедуп/pHash, качество, детектор, публикация статуса через outbox; потребление `user.access.v1` и `billing.fine.v1`; ретенция, legal hold, удаление, сверка с S3 | Pod на выделенном CPU-пуле узлов; KEDA по числу готовых заданий и возрасту самого старого | 2 |
 | Photo DB | PostgreSQL + PgBouncer (transaction pooling) | Метаданные, очередь заданий, удержания, pHash, аудит, outbox/inbox/idempotency | Вертикально; шардирование — по триггеру (§4.9) | primary + асинхронная реплика в другой AZ |
-| Photo Object Storage | S3-совместимое объектное хранилище, регион РФ | Оригиналы (неизменяемые, SSE-KMS, Object Lock), производные (превью), отчёты Inventory | Масштабирует провайдер / кластер Ceph RGW | Мульти-AZ хранение провайдера |
+| Photo Object Storage | Yandex Object Storage (S3-совместимое, регион РФ `ru-central1`), [ADR-004](../adr/ADR-004-external-providers.md) | Оригиналы (неизменяемые, SSE-KMS, Object Lock), производные (превью), отчёты Inventory | Масштабирует провайдер; квоты облака и лимиты запросов — §4.3.1 | Репликация ×3, по копии в каждой зоне доступности (классы STANDARD и COLD) |
 
 Соседи: Gateway маршрутизирует `/api/v1/photos/**` и `/admin/v1/photos/**`. Trip Saga Worker, Fleet API и Billing API вызывают внутренний GET. Trip Saga Worker и Fleet Event Worker потребляют `photo.status.v1`. Outbox CDC (Debezium) читает `outbox_event` из WAL Photo DB. Собственных outbox-relay процессов в сервисе нет.
 
@@ -91,15 +101,21 @@ PENDING_UPLOAD ──complete / CHECK_UPLOAD──▶ UPLOADED ──claim──
 | Internal Photo Controller | `GET /internal/v1/photos/{photoId}` — чтение по PK | Photo Repositories |
 | Idempotency Service | `Idempotency-Key`: `IN_PROGRESS` → `COMPLETED`, повтор сохранённого ответа, 422 при другом теле | `idempotency_record` |
 | Upload Session Service | Соответствие purpose → subjectType, лимиты, дедуп по содержимому, строка фото и `CHECK_UPLOAD` до выдачи URL | Access Policy, URL Presigner, Photo Repositories |
-| Upload Completion Service | HEAD объекта, сравнение размера и SHA-256, переход в `UPLOADED` и постановка `PROCESS` | Object Storage Client, Photo Repositories |
+| Upload Completion Service | HEAD объекта, сравнение размера (содержимое проверили хранилище по MD5 и worker по SHA-256), переход в `UPLOADED` и постановка `PROCESS` | Object Storage Client, Photo Repositories |
 | Access Policy | Владелец фото, роли и варианты просмотра, ранняя проверка штрафа по проекции `fine_ref` | Photo Repositories |
 | View URL Service | presigned GET (TTL 5 мин) на превью или оригинал; запись в аудит до выдачи ссылки | Access Policy, URL Presigner, Photo Repositories |
 | Hold & Deletion Service | Ручные удержания и их снятие; запросы удаления и переобработки → задания worker | Photo Repositories |
-| URL Presigner | SigV4 локально, без сетевого вызова: PUT с подписанными заголовками, GET с `response-cache-control` | AWS SDK v2 S3Presigner, ключ сервисного аккаунта |
-| Object Storage Client | `HeadObject` (checksum mode); тайм-аут 300 мс, 1 повтор, circuit breaker | Photo Object Storage |
+| URL Presigner | SigV4 локально, без сетевого вызова: PUT с подписанными заголовками, GET с `response-cache-control` | AWS SDK v2 S3Presigner, статический ключ доступа сервисного аккаунта из Vault (§4.3) |
+| Object Storage Client | `HeadObject` без checksum mode (размер, `VersionId`); AWS SDK v2 с `requestChecksumCalculation` и `responseChecksumValidation` = `WHEN_REQUIRED`; тайм-аут 300 мс, 1 повтор, circuit breaker | Photo Object Storage |
 | Photo Repositories | Spring JDBC: `photo`, `photo_processing_job`, `photo_retention_hold`, `photo_access_audit`, `fine_ref`, `idempotency_record`; транзакционные advisory lock | Photo DB через PgBouncer |
 
 Photo API **не публикует событий**: статус проверки публикует только worker. Поэтому у одного факта один производитель, а порядок задаёт `photo.version`.
+
+#### 2.1.1 C4: код компонента Upload Session Service
+
+Диаграмма раскрывает компонент внутри Photo API, который обслуживает `POST /api/v1/photos/upload-sessions`. Имена классов описывают проект Kotlin. Это главный компонент контейнера: только здесь фото появляется в системе, и здесь соблюдаются лимиты и правило «строка до URL». `PhotoPurpose` задаёт соответствие назначения и `subjectType` (`400 PURPOSE_SUBJECT_MISMATCH`), `AccessPolicy` проверяет `FINE_APPEAL` по `fine_ref` (`403 SUBJECT_NOT_OWNED`). `SessionReserver` захватывает `pg_advisory_xact_lock` по владельцу. Под этой блокировкой `UploadLimitPolicy` проверяет квоту 20 в час и 100 в сутки (`429 UPLOAD_RATE_LIMITED`) и лимит пары 3 активных фото или 6 сессий (`409 PHOTO_LIMIT_EXCEEDED`). Фото с тем же SHA-256 возвращается как `Existing` (200) без новой строки. Граница транзакции — метод `reserve()`: `idempotency_record`, `INSERT photo` (`PENDING_UPLOAD`) и задание `CHECK_UPLOAD` фиксируются вместе, а `UrlPresigner` подписывает presigned PUT уже после коммита, локально и без сети. [Исходник PlantUML](../../diagrams/services/photo/c4-upload-session-service.puml) · [Создание сессии](#321-post-apiv1photosupload-sessions)
+
+![C4. Классы Upload Session Service](../../diagrams/rendered/services/photo/c4-upload-session-service.svg)
 
 ### 2.2 Photo Processing Worker
 
@@ -172,9 +188,15 @@ Photo API **не публикует событий**: статус провер�
 
 Партиции создаёт и обслуживает `pg_partman` (`premake = 3`) по расписанию в БД, а не worker.
 
+#### 2.2.1 C4: код компонента Validation Pipeline
+
+Диаграмма раскрывает компонент внутри Photo Processing Worker, который выполняет задание `PROCESS`. Имена классов описывают проект Kotlin. Здесь принимается решение о фото: `VALIDATED` или `REJECTED` и набор флагов. Сначала `PhotoRepository.startProcessing` переводит фото в `PROCESSING` с `version + 1`; если фото уже удалено или обработано, задание снимается. Шаги `ValidationStep` (соседние компоненты от Integrity Checker & Decoder до Scooter Detector) выполняются по порядку вне транзакции БД и дополняют `PhotoUnderCheck`. Первый `Rejected` останавливает конвейер, а флаги только помечают фото для ручного разбора. Повтор шагов безопасен: оригинал читается по `original_version_id`, ключи превью детерминированы. Граница транзакции — `StatusOutboxWriter.commit()`: `photo_phash` с `ON CONFLICT (sha256)`, условный `UPDATE photo` по `version`, `outbox_event` (`PhotoValidated`/`PhotoRejected`) и удаление задания с fencing по `locked_by` и `attempts`. Поэтому два worker не опубликуют два итога. [Исходник PlantUML](../../diagrams/services/photo/c4-validation-pipeline.puml) · [Шаги конвейера](#22-photo-processing-worker)
+
+![C4. Классы Validation Pipeline](../../diagrams/rendered/services/photo/c4-validation-pipeline.svg)
+
 ## 3. API
 
-Общие правила: ошибки RFC 9457, заголовки, пагинация, конверт событий — в [api-conventions.md](../api-conventions.md). Время — RFC 3339 UTC, идентификаторы — UUIDv7. `sha256` во всех ответах и событиях — **hex в нижнем регистре** (64 символа). На входе `upload-sessions` — `sha256Base64`, как требует заголовок `x-amz-checksum-sha256`.
+Общие правила: ошибки RFC 9457, заголовки, пагинация, конверт событий — в [api-conventions.md](../api-conventions.md). Время — RFC 3339 UTC, идентификаторы — UUIDv7. `sha256` во всех ответах и событиях — **hex в нижнем регистре** (64 символа). На входе `upload-sessions` — `sha256Base64` (для дедупа и проверки worker) и `md5Base64` (для подписанного заголовка `Content-MD5`, который проверяет хранилище).
 
 Общие коды ошибок ([api-conventions §6](../api-conventions.md#6-ошибки-rfc-9457)) в таблицах ниже повторяются только там, где важны для сценария: `IDEMPOTENCY_KEY_REQUIRED`, `UNAUTHENTICATED`, `FORBIDDEN`, `RATE_LIMITED` (квота Gateway), `INTERNAL_ERROR`. Идемпотентность — по алгоритму [api-conventions §7](../api-conventions.md#7-идемпотентность-команд), scope `photo:<METHOD> <route-template>:<principal>`. Одно отличие: **presigned URL — секрет на предъявителя, поэтому в `idempotency_record.response_body` не сохраняется.** Повтор с тем же ключом возвращает сохранённый ответ (`Idempotency-Replayed: true`) с заново подписанным URL. Тот же приём применён к `auth/token` в конвенциях.
 
@@ -214,6 +236,7 @@ Photo API **не публикует событий**: статус провер�
 | `contentType` | string | `image/jpeg` \| `image/heic` \| `image/webp` |
 | `sizeBytes` | integer | 1 … 10 485 760 (10 МБ) |
 | `sha256Base64` | string | Base64 от 32 байт SHA-256 файла (44 символа) |
+| `md5Base64` | string | Base64 от 16 байт MD5 файла (24 символа); уходит в подписанный `Content-MD5`. Хранилище отклонит PUT с другим содержимым, но доверие к содержимому всё равно даёт только SHA-256, который пересчитывает worker |
 
 ```json
 {
@@ -222,7 +245,8 @@ Photo API **не публикует событий**: статус провер�
   "subjectId": "01a1aaf0-3e51-7b02-8d6c-2a9e4f1c7b30",
   "contentType": "image/jpeg",
   "sizeBytes": 412337,
-  "sha256Base64": "EABuNO2jZ/roeN0kwtmXR7Puuys8aWVdck5EBE5KmJ4="
+  "sha256Base64": "EABuNO2jZ/roeN0kwtmXR7Puuys8aWVdck5EBE5KmJ4=",
+  "md5Base64": "Q2hlY2tJbnRlZ3JpdHkxMg=="
 }
 ```
 
@@ -248,11 +272,11 @@ Photo API **не публикует событий**: статус провер�
   "status": "PENDING_UPLOAD",
   "upload": {
     "method": "PUT",
-    "url": "https://objstore.example.ru/scooter-photos-originals/originals/TRIP_PARKING/2026/11/05/01a1aafa-c2b8-7c3e-9a41-5f0d2e6b8a17?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=PHOTOAPIEXAMPLEKEY%2F20261105%2Fru-central1%2Fs3%2Faws4_request&X-Amz-Date=20261105T091203Z&X-Amz-Expires=600&X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bif-none-match%3Bx-amz-checksum-sha256&X-Amz-Signature=5f1c0e…",
+    "url": "https://objstore.example.ru/scooter-photos-originals/originals/TRIP_PARKING/2026/11/05/01a1aafa-c2b8-7c3e-9a41-5f0d2e6b8a17?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=PHOTOAPIEXAMPLEKEY%2F20261105%2Fru-central1%2Fs3%2Faws4_request&X-Amz-Date=20261105T091203Z&X-Amz-Expires=600&X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bcontent-type%3Bhost%3Bif-none-match&X-Amz-Signature=5f1c0e…",
     "headers": {
       "Content-Type": "image/jpeg",
       "Content-Length": "412337",
-      "x-amz-checksum-sha256": "EABuNO2jZ/roeN0kwtmXR7Puuys8aWVdck5EBE5KmJ4=",
+      "Content-MD5": "Q2hlY2tJbnRlZ3JpdHkxMg==",
       "If-None-Match": "*"
     },
     "expiresAt": "2026-11-05T09:22:03Z"
@@ -264,7 +288,7 @@ Photo API **не публикует событий**: статус провер�
 
 | HTTP | code | Условие |
 | --- | --- | --- |
-| 400 | `VALIDATION_FAILED` | Нет поля, неверный тип, `sizeBytes` > 10 МБ, неподдерживаемый `contentType`, неверный `sha256Base64`; детали в `errors[]` |
+| 400 | `VALIDATION_FAILED` | Нет поля, неверный тип, `sizeBytes` > 10 МБ, неподдерживаемый `contentType`, неверный `sha256Base64` или `md5Base64`; детали в `errors[]` |
 | 400 | `PURPOSE_SUBJECT_MISMATCH` | `subjectType` не соответствует `purpose` |
 | 401 | `UNAUTHENTICATED` | Нет или просрочен JWT |
 | 403 | `SUBJECT_NOT_OWNED` | `FINE_APPEAL`: по `fine_ref` штраф принадлежит другому пользователю |
@@ -293,14 +317,14 @@ Photo API **не публикует событий**: статус провер�
 
 - **PUT оригинала.** Метод, URL и **все** заголовки из `upload.headers` передаются без изменений: они входят в подпись. Хранилище отклонит запрос:
   - `403 SignatureDoesNotMatch` — при другом `Content-Type` или `Content-Length`;
-  - `400 BadDigest` — если содержимое не совпало с `x-amz-checksum-sha256`;
+  - `400 BadDigest` — если содержимое не совпало с `Content-MD5`;
   - `412 PreconditionFailed` — если объект уже существует (`If-None-Match: *`);
   - `403` — после `expiresAt`.
 
   Шифрование SSE-KMS задаётся настройкой бакета по умолчанию, клиент заголовков шифрования не передаёт. Загрузка одним PUT (≤ 10 МБ, multipart не нужен). Тайм-аут клиента — 60 с; повторы — в пределах TTL URL.
 - **Повторный PUT** после обрыва связи допустим, пока объект не создан. Если первый PUT на самом деле прошёл, ответ `412` означает «уже загружено» — сразу вызывается `complete`.
 - **GET превью или оригинала** — по URL из `view-url`. TTL 5 мин, `response-cache-control=private, no-store`, без CDN.
-- **Фолбэк.** Если хранилище не поддерживает `If-None-Match` на PUT, перезапись невозможна по другой причине: оригинал читается **по `original_version_id`**, закреплённому при `complete`. Лишние версии удаляются при сверке.
+- **Фолбэк.** Yandex Object Storage поддерживает `If-None-Match` на PutObject. Если провайдер его не поддерживает (запасной Cloud.ru указывает `If-None-Match` только для GET, HEAD и DELETE), перезапись не ломает доказательство по другой причине: оригинал читается **по `original_version_id`**, закреплённому при `complete`. Лишние версии удаляются при сверке.
 
 #### 3.2.3 `POST /api/v1/photos/{photoId}/complete`
 
@@ -312,7 +336,7 @@ Photo API **не публикует событий**: статус провер�
 
 1. Чтение фото. Чужое или несуществующее → 404: существование чужого фото не раскрывается.
 2. Если статус уже `UPLOADED`, `PROCESSING`, `VALIDATED` или `REJECTED` → `202` с текущим статусом, без HEAD.
-3. Иначе `HeadObject` с checksum mode: размер, `x-amz-checksum-sha256`, `VersionId`.
+3. Иначе `HeadObject` (без checksum mode): размер, `VersionId`. `ETag` для сверки содержимого не используется: при SSE-KMS он не обязан совпадать с MD5.
 4. Совпало → транзакция:
    ```sql
    UPDATE photo
@@ -320,7 +344,7 @@ Photo API **не публикует событий**: статус провер�
     WHERE photo_id = $1 AND status = 'PENDING_UPLOAD';
    ```
    Затем `INSERT` задания `PROCESS` (priority 1) и `DELETE` задания `CHECK_UPLOAD`.
-5. Объект есть, но размер или checksum не совпали (хранилище не проверило подпись) → фото `UPLOADED` + `PROCESS` с priority 0. Worker повторно проверит содержимое и опубликует `PhotoRejected`, а клиент сразу получает 422 и предлагает переснять.
+5. Объект есть, но размер не совпал (хранилище не проверило подпись) → фото `UPLOADED` + `PROCESS` с priority 0. Worker повторно проверит содержимое и опубликует `PhotoRejected`, а клиент сразу получает 422 и предлагает переснять.
 
 **Ответ `202 Accepted`:**
 
@@ -338,7 +362,7 @@ Photo API **не публикует событий**: статус провер�
 | 409 | `IDEMPOTENCY_IN_PROGRESS` | Тот же ключ ещё выполняется; `Retry-After: 1` |
 | 410 | `UPLOAD_SESSION_EXPIRED` | Фото в `EXPIRED` — нужна новая сессия |
 | 410 | `PHOTO_DELETED` | Фото удалено |
-| 422 | `UPLOAD_MISMATCH` | Размер или SHA-256 объекта не совпадает с заявленным |
+| 422 | `UPLOAD_MISMATCH` | Размер объекта не совпадает с заявленным. Несовпадение SHA-256 обнаруживает worker → `PhotoRejected` с `CHECKSUM_MISMATCH` |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Ключ уже использован для другого `photoId` |
 | 503 | `DEPENDENCY_UNAVAILABLE` | Photo DB или объектное хранилище недоступны (circuit breaker открыт); `Retry-After` |
 
@@ -553,7 +577,7 @@ Consumer group: `photo-processing-worker`. Каждое событие обра�
 
 | Данные | Хранилище | Почему |
 | --- | --- | --- |
-| Бинарные оригиналы и превью | **Photo Object Storage** (S3-совместимое, регион РФ) | ~0,4 ТБ/сут; в установившемся режиме ≈ 46 ТБ оригиналов (≈ 50 ТБ объектов вместе с превью, §4.8). Прямая загрузка и просмотр по presigned URL. Неизменяемость (versioning, Object Lock, legal hold), SSE-KMS, lifecycle. Стоимость ТБ в разы ниже, чем у SSD-томов БД. Erasure coding в нескольких AZ |
+| Бинарные оригиналы и превью | **Photo Object Storage** (Yandex Object Storage, регион РФ) | ~0,4 ТБ/сут; в установившемся режиме ≈ 46 ТБ оригиналов (≈ 50 ТБ объектов вместе с превью, §4.8). Прямая загрузка и просмотр по presigned URL. Неизменяемость (versioning, Object Lock, legal hold), SSE-KMS, lifecycle. Стоимость ТБ в разы ниже, чем у SSD-томов БД. Репликация ×3 по трём зонам доступности |
 | Метаданные, статусы, очередь заданий, удержания, pHash, аудит, outbox/inbox/idempotency | **Photo DB** (PostgreSQL, кластер `pg-core`) | Атомарная транзакция «статус + задание + outbox». Уникальность (точный дубль по SHA-256, одно активное задание на фото, одно удержание на штраф). Выборки по субъекту и владельцу. Очередь `FOR UPDATE SKIP LOCKED`. Тот же стек и эксплуатация, что у остальных сервисов |
 
 **Почему метаданные всё же в PostgreSQL, а не в тегах объектов или в отдельной NoSQL:**
@@ -568,7 +592,7 @@ Consumer group: `photo-processing-worker`. Каждое событие обра�
 | Аспект | `bytea` / large objects в PostgreSQL | Объектное хранилище + метаданные в PostgreSQL |
 | --- | --- | --- |
 | WAL и репликация | ≥ 0,4 ТБ/сут WAL только на вставку, плюс full-page writes и TOAST. Всё это идёт на каждую реплику и в WAL-архив. Logical decoding Debezium разбирает тот же WAL общего кластера `pg-core` | WAL ~4–8 МБ/с в пике — только метаданные |
-| Бэкапы и RTO | Базовый бэкап и восстановление 36+ ТБ — десятки часов (≈ 20 ч при 500 МБ/с) против целей RTO ≤ 2 мин при сбое узла и ≤ 1 ч при PITR ([data-storage §8.6](../data-storage.md#86-цели-rporto-проектные)) | БД ≈ 0,2 ТБ восстанавливается за десятки минут. Объекты защищены erasure coding и версиями |
+| Бэкапы и RTO | Базовый бэкап и восстановление 36+ ТБ — десятки часов (≈ 20 ч при 500 МБ/с) против целей RTO ≤ 2 мин при сбое узла и ≤ 1 ч при PITR ([data-storage §8.6](../data-storage.md#86-цели-rporto-проектные)) | БД ≈ 0,2 ТБ восстанавливается за десятки минут. Объекты защищены репликацией ×3 по зонам и версиями |
 | Стоимость | SSD-тома × (primary + реплики) + копии в бэкапах: тот же ТБ оплачивается 3–5 раз по цене SSD | Объектное хранилище, холодный класс после 30 дней |
 | Пул соединений | Загрузка 400 КБ с мобильной сети длится секунды. Всё это время запрос держит поток JVM и соединение PgBouncer → пул исчерпывается при 250 фото/с | Байты идут клиент → хранилище, сервис и БД не участвуют |
 | Память и лимиты | `bytea` материализуется целиком в памяти backend и JVM (лимит значения 1 ГБ). Чанки TOAST по ~2 КБ — ~200 строк на фото. JPEG уже сжат, TOAST-сжатие бесполезно | Потоковое чтение, лимит 10 МБ на объект |
@@ -581,15 +605,36 @@ Consumer group: `photo-processing-worker`. Каждое событие обра�
 
 | Бакет | Содержимое и ключ | Настройки |
 | --- | --- | --- |
-| `scooter-photos-originals` | Оригиналы как загружены, с EXIF: `originals/{purpose}/{yyyy}/{mm}/{dd}/{photoId}` (дата — UTC создания сессии) | Приватный, Block Public Access. Политика: только TLS (`aws:SecureTransport`), PUT без SSE-KMS запрещён. **Versioning** включён (обязателен для Object Lock). **Object Lock** без retention по умолчанию: legal hold ставится на конкретные объекты под удержанием, GOVERNANCE retention — на период после снятия удержания. **SSE-KMS** по умолчанию, ключ `photo-originals`, bucket key для снижения числа обращений к KMS. **Lifecycle:** прерывать незавершённые multipart через 1 сут; noncurrent-версии удалять через 1 сут; переход в холодный класс через 30 сут; страховочное expiration текущих версий через 5 лет — дольше любого срока без удержания (180 сут + 3 года). Основное удаление выполняет worker с учётом удержаний; заблокированные версии lifecycle удалить не может |
+| `scooter-photos-originals` | Оригиналы как загружены, с EXIF: `originals/{purpose}/{yyyy}/{mm}/{dd}/{photoId}` (дата — UTC создания сессии) | Приватный, Block Public Access. Политика: только TLS (`aws:SecureTransport`). Запрета «PUT без SSE-KMS» в политике нет: условие `s3:x-amz-server-side-encryption` проверяет заголовок запроса, а клиент его не передаёт, поэтому такой запрет отклонил бы все загрузки; шифрование гарантирует настройка бакета, а Inventory контролирует его статус (§4.6). **Versioning** включён (обязателен для Object Lock). **Object Lock** без retention по умолчанию: legal hold ставится на конкретные объекты под удержанием, GOVERNANCE retention — на период после снятия удержания. **SSE-KMS** по умолчанию (`PutBucketEncryption`, `aws:kms`), ключ `photo-originals`; bucket key в документации провайдера не найден, нагрузка на KMS (≈ 1,2 тыс. операций/с при проектной цели) проверяется нагрузочным тестом. **Lifecycle** (применяется раз в сутки по состоянию на полночь UTC и выполняется несколько часов, поэтому «1 сут» фактически 1–2 сут): прерывать незавершённые multipart через 1 сут; noncurrent-версии удалять через 1 сут; переход в класс COLD через 30 сут (`Transition`); ICE не используется: минимальный срок хранения 12 мес. длиннее ретенции 90/180 сут; страховочное expiration текущих версий через 5 лет — дольше любого срока без удержания (180 сут + 3 года). Основное удаление выполняет worker с учётом удержаний; заблокированные версии lifecycle удалить не может |
 | `scooter-photos-derivatives` | `previews/{purpose}/{yyyy}/{mm}/{dd}/{photoId}/w640.webp` и `…/w256.webp` | Приватный, SSE-KMS (отдельный ключ `photo-derivatives`), без versioning (производные пересоздаются), без expiration |
-| `scooter-photos-inventory` | Ежедневные отчёты S3 Inventory по двум бакетам: ключ, `versionId`, размер, дата, статус шифрования, статус legal hold | Приватный, SSE-KMS, expiration 14 сут |
+| `scooter-photos-inventory` | Ежедневные отчёты S3 Inventory (CSV, около 03:00 UTC) по двум бакетам с выгрузкой всех версий: ключ, `VERSION_ID` (есть только при выгрузке всех версий), размер, дата, `ENCRYPTION_STATUS`, `OBJECT_LOCK_LEGAL_HOLD_STATUS` | Приватный, доступ только у `photo-processing-worker`, expiration 14 сут. **Без шифрования бакета** — требование провайдера к целевому бакету Inventory. В отчётах нет содержимого фото, только ключи (`photoId`, назначение, дата) и служебные статусы |
 
-- **Регион и локализация.** Все бакеты, ключи KMS и реплики — на территории РФ (152-ФЗ ст. 18 ч. 5). Провайдер: облако РФ с S3 API или собственный Ceph RGW. У Ceph RGW при ~1,2 тыс. запросов/с нужен шардинг индекса бакета.
+- **Регион и локализация.** Все бакеты, ключи KMS и реплики — на территории РФ (152-ФЗ ст. 18 ч. 5). Провайдер — Yandex Object Storage ([ADR-004](../adr/ADR-004-external-providers.md)); его возможности и ограничения — §4.3.1.
 - **Префиксы.** Ключ начинается с назначения и даты: запросы распределяются по префиксам, а сверка и аварийная очистка идут по суткам. `photoId` в конце ключа делает его уникальным и позволяет сопоставить объект со строкой без чтения метаданных.
-- **IAM.** У `photo-api` — подпись PUT в `originals/*`, `HeadObject`, подпись GET производных и оригиналов (presigned URL наследует права подписавшего). У `photo-processing-worker` — `GetObject`/`GetObjectVersion`, `PutObject` в derivatives, `DeleteObject`/`DeleteObjectVersion`, `ListBucketVersions`, `PutObjectLegalHold`, `PutObjectRetention`, чтение `scooter-photos-inventory`. `BypassGovernanceRetention` есть только у break-glass роли службы безопасности. Учётные данные — короткоживущие, через workload identity. Срок жизни учётных данных подписи больше TTL URL, иначе URL станет недействительным раньше `expiresAt`.
+- **IAM.** У `photo-api` — подпись PUT в `originals/*`, `HeadObject`, подпись GET производных и оригиналов (presigned URL наследует права подписавшего). У `photo-processing-worker` — `GetObject`/`GetObjectVersion`, `PutObject` в derivatives, `DeleteObject`/`DeleteObjectVersion`, `ListBucketVersions`, `PutObjectLegalHold`, `PutObjectRetention`, чтение `scooter-photos-inventory`. Обход GOVERNANCE (`X-Amz-Bypass-Governance-Retention: true`) у провайдера доступен только роли `storage.admin`; её получает лишь break-glass роль службы безопасности, сервисным аккаунтам она не выдаётся (условий политики на Object Lock у провайдера нет, поэтому ограничение держится на ролях). Роль, которой можно загружать объекты (`storage.uploader`), у провайдера также ставит и снимает legal hold, поэтому несовпадение legal hold с удержаниями в БД ловит сверка Inventory (§4.6). Точное соответствие ролей провайдера перечисленным действиям проверяется на стенде. **Ключи подписи:** presigned URL у провайдера подписывается статическими ключами доступа, поэтому workload identity для подписи не используется: статический ключ сервисного аккаунта хранится в Vault, ротация — с перекрытием двух ключей не меньше TTL URL (10 мин), иначе URL станет недействительным раньше `expiresAt`.
 - **Без CDN и без CORS.** Мобильное приложение не браузер. Публичный кеш для ПДн недопустим.
-- **Фолбэки возможностей провайдера.** Нет `x-amz-checksum-sha256` → подписывается `Content-MD5`, а SHA-256 проверяет worker. Нет `If-None-Match` → защищает закреплённый `original_version_id`. Нет Object Lock → удержание только в БД плюс запрет удаления в IAM для всех, кроме задания `DELETE_OBJECTS`. Нет Inventory → `ListObjectsV2` по суточному префиксу.
+- **Фолбэки возможностей провайдера.** У Yandex Object Storage `x-amz-checksum-sha256` не документирован, поэтому основной путь — подписанный `Content-MD5`, а SHA-256 проверяет worker. Остальные фолбэки нужны при переходе на запасной Cloud.ru: нет `If-None-Match` на PUT → защищает закреплённый `original_version_id`; нет `Transition` в lifecycle → перевод в холод через `CopyObject` в worker с явной установкой блокировки на копию (при копировании она не наследуется) и удалением исходной версии; нет шифрования бакета по умолчанию → заголовки `x-amz-server-side-encryption` и `kms-key-id` добавляются в подпись presigned PUT и в `upload.headers`; нет Inventory → `ListObjectsV2` по суточному префиксу. Нет Object Lock (у других провайдеров) → удержание только в БД плюс запрет удаления в IAM для всех, кроме задания `DELETE_OBJECTS`.
+
+#### 4.3.1 Провайдер Yandex Object Storage: возможности и ограничения
+
+Факты проверены по документации провайдера 2026-12-12, выбор и сравнение с Cloud.ru, VK Cloud и Selectel — в [ADR-004](../adr/ADR-004-external-providers.md).
+
+| Возможность / ограничение | Значение у Yandex Object Storage | Как учтено в сервисе |
+| --- | --- | --- |
+| Срок presigned URL | `X-Amz-Expires` до 2 592 000 с (30 сут); подпись — статическими ключами доступа | TTL 10 мин (PUT) и 5 мин (GET) с большим запасом; статический ключ сервисного аккаунта в Vault, ротация с перекрытием (§4.3) |
+| Контроль целостности при загрузке | `Content-MD5` поддерживается; `x-amz-checksum-sha256` и `x-amz-sdk-checksum-algorithm` в описании PutObject не упомянуты | Подписанный `Content-MD5` (поле `md5Base64`, §3.2.1), SHA-256 пересчитывает worker; `HeadObject` без checksum mode; в AWS SDK v2 `requestChecksumCalculation` и `responseChecksumValidation` = `WHEN_REQUIRED` (поведение с провайдером проверить на стенде) |
+| Запрет перезаписи | `If-None-Match: *` и `If-Match` на PutObject | `If-None-Match: *` в подписи PUT; закреплённый `original_version_id` — вторая защита |
+| Object Lock | GOVERNANCE, COMPLIANCE, legal hold; нужен versioning; заблокированную версию не удаляют ни вручную, ни lifecycle; при блокировке по умолчанию `Content-MD5` обязателен | Legal hold на удерживаемых объектах, GOVERNANCE retention после снятия удержания (§4.7); блокировки по умолчанию на бакете фото нет, `Content-MD5` всё равно подписан |
+| Обход GOVERNANCE и права | Только `storage.admin` с `X-Amz-Bypass-Governance-Retention: true`; legal hold ставит и снимает `storage.uploader`; условий bucket policy на Object Lock нет | `storage.admin` — только break-glass; расхождения legal hold ловит сверка Inventory (§4.6) |
+| Шифрование | Ключ KMS по умолчанию на бакете (`PutBucketEncryption`, только `aws:kms`); bucket key не найден | Шифрование задаёт бакет, клиент заголовков не передаёт; запрета в политике по заголовку нет (§4.3); нагрузка на KMS — в нагрузочном тесте |
+| Lifecycle | `Transition` (STANDARD → COLD/ICE), `NoncurrentVersionExpiration` от 1 сут, `AbortIncompleteMultipartUpload`; применяется раз в сутки по состоянию на полночь UTC, выполняется несколько часов | COLD через 30 сут; noncurrent-версии через 1 сут (фактически 1–2 сут); цену перехода между классами выяснить до запуска |
+| S3 Inventory | CSV, ежедневно около 03:00 UTC (время может меняться), eventual consistency; поля `ENCRYPTION_STATUS`, `OBJECT_LOCK_LEGAL_HOLD_STATUS`, `VERSION_ID` (только при выгрузке всех версий); целевой бакет без шифрования | Бакет отчётов без шифрования с доступом только у worker; выгрузка всех версий; перед любым действием по строке отчёта — `HeadObject` (§4.6) |
+| GetObject | `response-cache-control`, `response-content-type`, `versionId` | Presigned GET с `private, no-store`; worker читает оригинал по `original_version_id` |
+| Классы и надёжность | STANDARD, COLD, ICE (минимум 12 мес.); STANDARD и COLD — репликация ×3, по копии в каждой зоне; SLA 99,98 % для всех классов | ICE не используется; формулировки об отказоустойчивости — по репликации ×3 (§4.10) |
+| Квоты облака по умолчанию | Объём 1 024 ГБ, 25 бакетов (меняются через поддержку); объект до 5 ТБ, один PUT до 5 ГБ | До запуска поднять объём не меньше чем до 60 ТБ (≈ 50 ТБ фото плюс Archive Store); Photo использует 3 бакета |
+| Лимиты запросов | Лимиты запросов в секунду и пропускной способности в открытых источниках не найдены | Нагрузочный тест на 250 фото/с (≈ 750 PUT/с, ≈ 1,2 тыс. запросов/с); запасной план — деление бакета оригиналов (§5.1) |
+| Цены | Хранение STANDARD 2,376 ₽ и COLD 1,2672 ₽ за ГБ в месяц; GET/HEAD STANDARD 0,46 ₽ за 10 000; PUT в COLD 13,90 ₽ за 10 000 (с НДС). Цена PUT для STANDARD на официальной странице не найдена, цена перехода между классами — тоже | Оценка стоимости — в ADR-004, ориентировочная до подтверждения этих двух цен |
+| 152-ФЗ | Платформа заявляет аттестат ИСПДн по УЗ-1; Object Storage на странице не упомянут, номер и срок не указаны | Копию аттестата и перечень сервисов в области действия запросить до запуска (условие в ADR-004) |
 
 ### 4.4 Схема Photo DB
 
@@ -866,7 +911,7 @@ Fencing в последнем `DELETE` защищает от «воскресш�
 | Строка `DELETED`, объект остался | Inventory | Повторное удаление, алерт P2 |
 | Legal hold в S3 не совпадает с `legal_hold_applied` или с активными удержаниями | Inventory (статус legal hold) | Задание `SYNC_LEGAL_HOLD` |
 | Страховочный lifecycle поставил delete marker на объект под удержанием | Inventory: текущая версия — маркер, у строки действует удержание | Маркер удаляется, версия под legal hold снова текущая |
-| Объект без SSE-KMS | Inventory (статус шифрования) | Алерт P1: нарушена политика бакета |
+| Объект без SSE-KMS | Inventory (`ENCRYPTION_STATUS`) | Алерт P1: нарушена настройка шифрования бакета |
 
 Сверка Inventory ↔ БД (ежедневно). Storage Reconciler потоково читает отчёт и разбирает `photoId` из ключа. Пачками по 10 000 он сравнивает отчёт со строками `photo` на **реплике**, а расхождения перепроверяет на primary и HEAD-запросом перед действием. Объекты моложе 24 ч пропускаются: отчёт и реплика могут отставать.
 
@@ -950,7 +995,7 @@ Fencing в последнем `DELETE` защищает от «воскресш�
 - **Outbox и failover.** Слот Debezium синхронизируется на реплику (`failover = true`, PostgreSQL 17+), на primary задан `synchronized_standby_slots` ([data-storage §8.8](../data-storage.md#88-logical-replication-slots-для-debezium)). Событие не публикуется раньше, чем его строка дошла до реплики. Поэтому после failover не бывает опубликованного `PhotoValidated` для фото, которое «откатилось» в `PROCESSING`.
 - **Реплика** обслуживает сверку Inventory, admin-поиск и отчёты. Чтения после записи (GET сразу после `complete`, внутренний GET) идут в primary.
 - **Бэкапы.** pgBackRest или WAL-G: еженедельный полный, ежедневный инкрементальный, WAL-архив. PITR 14 сут, хранилище бэкапов в РФ, шифрование. Восстановление ~0,2 ТБ — десятки минут. После восстановления на точку в прошлом обязательна внеочередная сверка Inventory ↔ БД.
-- **Объекты.** Erasure coding провайдера в нескольких AZ. Versioning защищает от перезаписи и ошибочного удаления на 1 сут. Отдельной копии всего бакета нет: стоимость ×2 при ≈ 50 ТБ. Опционально — репликация объектов под удержанием во второй регион РФ.
+- **Объекты.** Репликация ×3 провайдера, по копии в каждой зоне доступности (STANDARD и COLD); SLA провайдера 99,98 %. Versioning защищает от перезаписи и ошибочного удаления на 1–2 сут (lifecycle выполняется раз в сутки). Отдельной копии всего бакета нет: стоимость ×2 при ≈ 50 ТБ. Опционально — репликация объектов под удержанием во второй регион РФ.
 
 ### 4.11 Безопасность и ПДн
 
@@ -976,11 +1021,13 @@ Fencing в последнем `DELETE` защищает от «воскресш�
 | Worker, пул обслуживания | 2 потока на pod: `CHECK_UPLOAD`, `SYNC_LEGAL_HOLD`, `DELETE_OBJECTS` | Вместе с pod | Bulkhead: всплеск удалений не тормозит проверку загрузок, и наоборот |
 | Планировщики | Одна реплика под `pg_try_advisory_xact_lock` | — | Свипы пачками по 1 000; удаление ≈ 1 млн фото/сут ≈ 12/с в фоне |
 | Photo DB | Вертикально; ~2 тыс. транзакций/с в пик | — | Вынос из `pg-core`, затем шардирование по триггеру (§4.9) |
-| Объектное хранилище | При проектной цели ≈ 1,2 тыс. запросов/с, 0,8 Гбит/с | Провайдер | Префиксы по назначению и дате |
+| Объектное хранилище | При проектной цели ≈ 1,2 тыс. запросов/с (≈ 750 PUT/с), 0,8 Гбит/с | Провайдер | Префиксы по назначению и дате. Лимиты запросов Yandex Object Storage не опубликованы: до запуска — нагрузочный тест на 250 фото/с и запрос лимитов на бакет. Если лимит на бакет окажется ниже, оригиналы делятся на N бакетов по байту владельца в `photoId` (§4.9) в пределах квоты 25 бакетов на облако |
 
 Приоритеты очереди `PROCESS`: 0 — несовпадение при `complete` (быстрый отказ); 1 — `TRIP_PARKING` (влияет на `TripEnded`); 2 — `FINE_APPEAL`; 3 — `DAMAGE_REPORT`; 5 — переобработка.
 
 ### 5.2 Отказы и деградация
+
+Ни один отказ Photo Service не блокирует завершение поездки и не теряет уже загруженный оригинал: при сбое загрузки поездка завершается с причиной пропуска фото, задания повторяются с backoff, а «забытые» загрузки находит сверка.
 
 | Отказ | Что видят пользователь и потребители | Поведение |
 | --- | --- | --- |
@@ -1022,4 +1069,12 @@ Fencing в последнем `DELETE` защищает от «воскресш�
 - лаг удаления — ≤ 24 ч;
 - пропавших объектов — 0.
 
-Проверка решения и сценарии отказов в целом — [lab-01 §8](../lab-01.md#8-потенциальные-проблемы-и-проверка-решения).
+### 5.4 Принятые компромиссы
+
+| Компромисс | Почему принят | Мера |
+| --- | --- | --- |
+| Отдельный сервис и БД, статус фото приходит в конечном счёте | Три потребителя с разными сценариями, свой профиль нагрузки и требования 152-ФЗ к хранению | Общий владелец Trip и Photo; Trip сверяет статус внутренним GET через 30 мин после `ENDED` |
+| Минутный всплеск до 250 фото/с обрабатывается очередью, а не резервом pod | Держать 40 pod ради минутного пика дороже | 20 pod ≈ 130 фото/с устойчиво; очередь ~7 тыс. рассасывается за 1–2 мин; приоритет у `TRIP_PARKING` |
+| Лимиты запросов объектного хранилища не опубликованы | Зависит от провайдера | Нагрузочный тест на 250 фото/с и запрос лимитов до запуска; при необходимости — деление оригиналов на N бакетов (§4.9) |
+
+Проверка решения и сценарии отказов в целом — [lab-01 §8](../lab-01.md#9-остаточные-компромиссы-и-проверка-решения).

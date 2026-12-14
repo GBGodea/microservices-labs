@@ -16,7 +16,7 @@ Container_Boundary(geo_api, "Geofence API") {
   Component(admin_ctl, "AdminGeofenceController", "Spring MVC", "/admin/v1/geofences, /geofence-versions; роли, Idempotency-Key, If-Match")
   Component(updater, "VersionCacheUpdater", "Kafka consumer (assign) + @Scheduled", "Событие → загрузка версии → checksum → замена; сверка с БД раз в 60 с")
 
-  Component(check_svc, "GeoCheckService", "Kotlin", "Ключ (tripId, finishOperationId), порядок шагов, одна транзакция записи")
+  Component(check_svc, "GeoCheckService", "Kotlin", "Ключи START:{measurementId} / FINISH:{finishOperationId}[:{measurementId}], порядок шагов, одна транзакция записи")
   Component(version_svc, "GeofenceVersionService", "Kotlin", "DRAFT → VALIDATED → PUBLISHED; блокировка города; неизменяемость")
 
   Component(verifier, "MeasurementVerifier", "Kotlin, Ed25519", "Строка TLM1 (Telemetry §3.3.1), подпись по kid, свежесть 30/60 с, точность ≤ 25 м, расхождение часов; lockState только фиксируется")

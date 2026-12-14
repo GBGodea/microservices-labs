@@ -22,7 +22,7 @@ rectangle "Pricing\nТарификация\n[Pricing Service]" as pricing
 rectangle "Billing\nРасчёты и штрафы\n[Billing Service]" as billing
 rectangle "Geofencing\nГеополитики\n[Geofence Service]" as geo
 rectangle "Photo Evidence\nФотофиксация\n[Photo Service]\nподдерживающий поддомен" as photo
-rectangle "Платёжный провайдер\nВнешний контекст" as psp #F1F5F9
+rectangle "Платёжный провайдер\n(CloudPayments, ADR-004)\nВнешний контекст" as psp #F1F5F9
 
 rental --> users : Проверяет право старта\nOHS/PL; User U, Rental D
 users ..> rental : UserAccessChanged\nPL; User U, Rental D

@@ -1,0 +1,133 @@
+@startuml c4-upload-session-service
+title C4 — уровень 4: код компонента Upload Session Service
+skinparam classAttributeIconSize 0
+hide empty members
+top to bottom direction
+
+package "Upload Session Service · Photo API · проект Kotlin" {
+  class UploadSessionService {
+    +createSession(cmd: CreateUploadSessionCommand): UploadSessionResponse
+    -objectKey(purpose: PhotoPurpose, photoId: UUID): String
+  }
+
+  class CreateUploadSessionCommand <<data class>> {
+    ownerUserId: UUID
+    idempotencyKey: String
+    purpose: PhotoPurpose
+    subjectType: SubjectType
+    subjectId: UUID
+    contentType: String
+    sizeBytes: Int
+    sha256Base64: String
+    md5Base64: String
+    correlationId: String
+  }
+
+  enum PhotoPurpose {
+    TRIP_PARKING(TRIP)
+    DAMAGE_REPORT(SCOOTER)
+    FINE_APPEAL(FINE)
+    subjectType: SubjectType
+  }
+
+  class SessionReserver <<@Transactional>> {
+    +reserve(cmd: CreateUploadSessionCommand): SessionOutcome
+    -findDuplicate(photos: List<SubjectPhoto>, sha256: ByteArray): SubjectPhoto?
+  }
+
+  class UploadLimitPolicy {
+    MAX_ACTIVE_PER_SUBJECT = 3
+    MAX_SESSIONS_PER_SUBJECT = 6
+    MAX_SESSIONS_PER_HOUR = 20
+    MAX_SESSIONS_PER_DAY = 100
+    +checkQuota(lastHour: Int, lastDay: Int): Unit
+    +checkSubject(photos: List<SubjectPhoto>): Unit
+  }
+
+  interface SessionOutcome <<sealed interface>> {
+    photoId: UUID
+    status: PhotoStatus
+    objectKey: String
+    uploadExpiresAt: Instant
+  }
+
+  class Created <<data class>> {
+    status = PENDING_UPLOAD
+    httpStatus = 201
+  }
+
+  class Existing <<data class>> {
+    httpStatus = 200
+  }
+
+  enum UploadSessionErrorCode {
+    PURPOSE_SUBJECT_MISMATCH(400)
+    SUBJECT_NOT_OWNED(403)
+    PHOTO_LIMIT_EXCEEDED(409)
+    UPLOAD_RATE_LIMITED(429)
+    httpStatus: Int
+  }
+}
+
+package "Access Policy · Photo API" {
+  class AccessPolicy {
+    +checkFineAppeal(fineId: UUID, userId: UUID): Unit
+  }
+}
+
+package "Photo Repositories · Photo API" {
+  interface PhotoSessionRepository {
+    +lockOwner(ownerUserId: UUID): Unit
+    +countOwnerSessions(ownerUserId: UUID, since: Instant): Int
+    +findSubjectPhotos(ownerUserId: UUID, subjectType: SubjectType, subjectId: UUID): List<SubjectPhoto>
+    +insertPhoto(photo: NewPhoto): Unit
+    +insertCheckUploadJob(photoId: UUID, nextRunAt: Instant): Unit
+  }
+}
+
+package "URL Presigner · Photo API" {
+  class UrlPresigner {
+    +presignPut(objectKey: String, contentType: String, sizeBytes: Int, md5Base64: String, ttl: Duration): PresignedUpload
+  }
+}
+
+UploadSessionService ..> CreateUploadSessionCommand : принимает команду
+UploadSessionService --> PhotoPurpose : purpose → subjectType
+UploadSessionService --> SessionReserver : транзакция без сети
+UploadSessionService --> UrlPresigner : подпись после COMMIT
+SessionReserver --> AccessPolicy : FINE_APPEAL по fine_ref
+SessionReserver --> UploadLimitPolicy : квоты
+SessionReserver --> PhotoSessionRepository : lock, чтения, INSERT
+SessionReserver ..> SessionOutcome : результат
+SessionOutcome <|.. Created
+SessionOutcome <|.. Existing
+SessionReserver ..> UploadSessionErrorCode : отказ → откат
+
+note left of SessionReserver
+  Одна транзакция: idempotency_record (IN_PROGRESS)
+  → pg_advisory_xact_lock по owner_user_id
+  → квота 20/ч и 100/сут, лимит пары 3 активных / 6 сессий
+  → дедуп: тот же sha256 не в REJECTED/EXPIRED/DELETED → Existing
+  → INSERT photo (PENDING_UPLOAD, upload_expires_at = now() + 10 мин)
+  → INSERT photo_processing_job (CHECK_UPLOAD, next_run_at = +2 мин)
+  → idempotency_record (COMPLETED, ответ без URL) → COMMIT.
+  Блокировка по владельцу, а не по паре: квоты общие на все субъекты.
+end note
+
+note right of UploadSessionService
+  Строка фото фиксируется до выдачи URL.
+  presigned PUT (TTL 10 мин) подписывается локально, без сети:
+  Content-Type, Content-Length, Content-MD5, If-None-Match: *.
+  x-amz-checksum-sha256 у Yandex Object Storage не документирован:
+  SHA-256 пересчитывает Validation Pipeline (Photo Processing Worker).
+  Existing в PENDING_UPLOAD — новая подпись; иначе upload = null.
+  Повтор с тем же Idempotency-Key подписывает URL заново.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Access Policy, Photo Repositories и URL Presigner —
+  соседние компоненты Photo API, показаны только используемые типы.
+endlegend
+@enduml

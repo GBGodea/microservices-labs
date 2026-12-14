@@ -1,0 +1,146 @@
+@startuml c4-price-calculation-engine
+!pragma layout smetana
+title C4 — уровень 4: код компонента PriceCalculationEngine
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "PriceCalculationEngine · Pricing API · проект Kotlin" {
+  class PriceCalculationEngine {
+    +calculate(request: PriceCalculationRequest, requestedBy: String): PriceCalculationResult
+  }
+
+  class PriceCalculationRequest <<data class>> {
+    tripId: UUID
+    snapshot: JsonObject
+    snapshotHash: String
+    startedAt: Instant
+    endedAt: Instant
+    billableUntil: Instant
+  }
+
+  class SnapshotValidator {
+    +validate(request: PriceCalculationRequest): ValidatedSnapshot
+  }
+
+  class ValidatedSnapshot <<data class>> {
+    quoteId: UUID
+    tariffId: UUID
+    tariffVersion: Int
+    algorithmVersion: String
+    currency: String
+    rules: TariffRules
+    expiresAt: Instant
+  }
+
+  class TariffRules <<data class>> {
+    unlockFeeMinor: Long
+    perMinuteMinor: Long
+    roundingRule: RoundingRule
+    minimumChargeMinor: Long
+    maxTripChargeMinor: Long
+  }
+
+  class AlgorithmRegistry {
+    +find(algorithmVersion: String): PricingAlgorithm?
+  }
+
+  interface PricingAlgorithm {
+    algorithmVersion: String
+    +price(rules: TariffRules, startedAt: Instant, endedAt: Instant, billableUntil: Instant): PriceBreakdown
+  }
+
+  class LinearV1Algorithm {
+    algorithmVersion = "linear-v1"
+  }
+
+  class PriceBreakdown <<data class>> {
+    billableSeconds: Long
+    totalMinor: Long
+    lines: List<PriceLine>
+    .. сумма lines = totalMinor ..
+  }
+
+  class CalculationIdFactory {
+    +inputHash(request: PriceCalculationRequest, algorithmVersion: String): String
+    +calculationId(inputHash: String, startedAt: Instant): UUID
+  }
+
+  class PriceCalculationResult <<data class>> {
+    calculationId: UUID
+    total: Money
+    lines: List<PriceLine>
+    algorithmVersion: String
+    billableSeconds: Long
+    tariffId: UUID
+    tariffVersion: Int
+  }
+
+  note bottom of SnapshotValidator
+    Проверки строго по порядку, любая — 422:
+    SNAPSHOT_HASH_MISMATCH (JCS + SHA-256),
+    SNAPSHOT_TRIP_MISMATCH,
+    UNSUPPORTED_ALGORITHM_VERSION,
+    SNAPSHOT_TARIFF_MISMATCH (правила = опубликованная
+    tariff_version из LRU TariffCatalogCache или по PK),
+    QUOTE_MISMATCH (quote ещё жива, snapshot_hash иной),
+    INVALID_TIME_RANGE.
+    Истёкшая котировка не отклоняется:
+    метрика pricing_expired_quote_used_total.
+  end note
+
+}
+
+package "SnapshotCanonicalizerAndSigner · Pricing API" {
+  interface SnapshotCanonicalizerAndSigner {
+    +snapshotHash(snapshot: JsonObject): String
+  }
+}
+
+package "TariffCatalogCache · Pricing API" {
+  interface TariffCatalogCache {
+    +rules(tariffId: UUID, tariffVersion: Int): TariffRules?
+  }
+}
+
+package "Repositories · Pricing API" {
+  interface CalculationJournal {
+    +insertIfAbsent(result: PriceCalculationResult, inputHash: String, requestedBy: String): Boolean
+    +find(calculationId: UUID): PriceCalculationResult?
+    +isInHotWindow(startedAt: Instant): Boolean
+  }
+}
+
+note bottom of CalculationJournal
+  Одна вставка без внешних вызовов:
+  INSERT INTO price_calculation ...
+  ON CONFLICT (calculation_id) DO NOTHING.
+  Строка уже есть: возвращается сохранённый
+  результат; если пересчёт отличается —
+  алерт NON_DETERMINISTIC_CALCULATION.
+  startedAt вне горячего окна 13 мес. —
+  ответ без записи в журнал.
+end note
+
+PriceCalculationEngine ..> PriceCalculationRequest : принимает
+PriceCalculationEngine --> SnapshotValidator : проверяет snapshot
+SnapshotValidator ..> ValidatedSnapshot : возвращает
+ValidatedSnapshot *-- TariffRules
+SnapshotValidator --> AlgorithmRegistry : algorithmVersion есть в реестре?
+PriceCalculationEngine --> AlgorithmRegistry : выбирает алгоритм
+AlgorithmRegistry o-- PricingAlgorithm
+PricingAlgorithm <|.. LinearV1Algorithm
+PricingAlgorithm ..> PriceBreakdown : чистая функция, Long
+PriceCalculationEngine --> CalculationIdFactory : детерминированный ID
+PriceCalculationEngine --> CalculationJournal : запись в журнал
+CalculationJournal ..> PriceCalculationResult : хранит
+SnapshotValidator --> SnapshotCanonicalizerAndSigner : snapshotHash (JCS + SHA-256)
+SnapshotValidator --> TariffCatalogCache : правила опубликованной версии
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса; ромб — состав (композиция, агрегация).
+  Пакеты SnapshotCanonicalizerAndSigner, TariffCatalogCache и Repositories —
+  соседние компоненты Pricing API, показаны только используемые типы.
+endlegend
+@enduml

@@ -1,0 +1,126 @@
+@startuml c4-finish-trip-handler
+!pragma layout smetana
+title C4 — уровень 4: код компонента Finish Trip Handler
+skinparam classAttributeIconSize 0
+hide empty members
+top to bottom direction
+
+package "Finish Trip Handler · Trip API · проект Kotlin" {
+  class FinishTripHandler <<@Transactional>> {
+    +handle(cmd: FinishTripCommand): FinishAccepted
+    -rejectNotUpdated(cmd: FinishTripCommand): Nothing
+    -linkPhoto(cmd: FinishTripCommand, evidence: ParkingEvidence): Unit
+  }
+
+  class FinishTripCommand <<data class>> {
+    tripId: UUID
+    userId: UUID
+    idempotencyKey: String
+    requestHash: ByteArray
+    parkingPhotoId: UUID?
+    photoSkipReason: PhotoSkipReason?
+    clientLocation: ClientLocation?
+  }
+
+  class FinishAccepted <<data class>> {
+    operationId: UUID
+    status: OperationStatus = ACCEPTED
+  }
+
+  class FinishRejected <<exception>> {
+    code: FinishErrorCode
+    operationId: UUID?
+  }
+}
+
+package "Trip State Machine & Policies · Trip API" {
+  class PhotoPolicy {
+    +resolve(parkingPhotoId: UUID?, photoSkipReason: PhotoSkipReason?): ParkingEvidence
+    +isAcceptable(link: PhotoLink?, userId: UUID): Boolean
+  }
+
+  interface ParkingEvidence <<sealed interface>> {
+    initialStatus: ParkingPhotoStatus
+  }
+
+  class Photo <<data class>> {
+    photoId: UUID
+    initialStatus = PENDING
+  }
+
+  class Skipped <<data class>> {
+    reason: PhotoSkipReason
+    initialStatus = MISSING
+  }
+
+  enum FinishErrorCode {
+    VALIDATION_FAILED(400)
+    TRIP_NOT_FOUND(404)
+    TRIP_NOT_ACTIVE(409)
+    FINISH_ALREADY_IN_PROGRESS(409)
+    PHOTO_REQUIRED(422)
+    PARKING_PHOTO_INVALID(422)
+    httpStatus: Int
+  }
+
+  class TripStateMachine {
+    +finishConflict(current: TripStatus?): FinishErrorCode
+  }
+}
+
+package "Trip Write Repository · Trip API" {
+  interface TripWriteRepository {
+    +markEnding(cmd: FinishTripCommand, evidence: ParkingEvidence): Long?
+    +findStatus(tripId: UUID, userId: UUID): TripStatus?
+    +activeOperationId(tripId: UUID): UUID?
+    +linkParkingPhoto(photoId: UUID, tripId: UUID): PhotoLink?
+    +copyPhotoStatus(tripId: UUID, status: ParkingPhotoStatus): Unit
+    +insertFinishOperation(operationId: UUID, cmd: FinishTripCommand): Unit
+    +insertSagaStep(operationId: UUID, tripId: UUID, stepType: StepType): Unit
+    +insertTransition(tripId: UUID, from: TripStatus, to: TripStatus, tripVersion: Long, operationId: UUID): Unit
+  }
+
+  class PhotoLink <<data class>> {
+    status: ParkingPhotoStatus
+    ownerUserId: UUID?
+    rejectReason: String?
+  }
+}
+
+FinishTripHandler ..> FinishTripCommand : принимает команду
+FinishTripHandler ..> FinishAccepted : возвращает 202
+FinishTripHandler --> PhotoPolicy : проверяет фото
+PhotoPolicy ..> ParkingEvidence : строит
+ParkingEvidence <|.. Photo
+ParkingEvidence <|.. Skipped
+FinishTripHandler --> TripStateMachine : объясняет 0 строк UPDATE
+FinishTripHandler --> TripWriteRepository : все записи в одной транзакции
+TripWriteRepository ..> PhotoLink : возвращает связь фото
+FinishTripHandler ..> FinishRejected : бросает, откат
+FinishRejected --> FinishErrorCode
+
+note bottom of FinishTripHandler
+  Одна транзакция БД без сетевых вызовов: idempotency_record,
+  UPDATE trip ACTIVE→ENDING, trip_parking_photo,
+  trip_operation FINISH, saga_step LOAD_FINISH_MEASUREMENT,
+  trip_transition. Любой FinishRejected откатывает всё.
+  Повтор с тем же Idempotency-Key возвращает сохранённый 202.
+  Photo не вызывается, статус проверки не ждём.
+end note
+
+note bottom of TripWriteRepository
+  markEnding: UPDATE ... WHERE status = 'ACTIVE' RETURNING version.
+  Из двух параллельных finish выигрывает один; null → findStatus.
+  finish_requested_at по часам БД; first_finish_requested_at
+  сохраняется, если моложе 10 мин.
+  linkParkingPhoto: INSERT ... ON CONFLICT (photo_id);
+  null — фото другого субъекта.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Trip State Machine & Policies и Trip Write Repository —
+  соседние компоненты Trip API, показаны только используемые типы.
+endlegend
+@enduml

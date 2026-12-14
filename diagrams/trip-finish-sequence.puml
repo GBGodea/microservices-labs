@@ -33,14 +33,14 @@ queue "Kafka" as kafka
 participant "Billing Settlement\nWorker" as bsw
 
 == Фото парковки: загрузка напрямую в объектное хранилище ==
-client -> gw : POST /api/v1/photos/upload-sessions\n{purpose: TRIP_PARKING, subjectType: TRIP,\nsubjectId: tripId, contentType, sizeBytes, sha256Base64}
+client -> gw : POST /api/v1/photos/upload-sessions\n{purpose: TRIP_PARKING, subjectType: TRIP,\nsubjectId: tripId, contentType, sizeBytes,\nsha256Base64, md5Base64}
 gw -> papi : проксирует
 papi --> client : 201 {photoId, upload {PUT, url, headers, expiresAt: +10 мин}}
-client -> s3 : PUT presigned URL (Content-Type,\nContent-Length, x-amz-checksum-sha256)
+client -> s3 : PUT presigned URL (Content-Type, Content-Length,\nContent-MD5, If-None-Match: *)
 s3 --> client : 200
 client -> gw : POST /api/v1/photos/{photoId}/complete
 gw -> papi : проксирует
-papi -> s3 : HEAD объекта
+papi -> s3 : HEAD объекта (размер, VersionId)
 papi --> client : 202 {photoId, status: UPLOADED}
 
 == Команда завершения: Trip не ждёт проверки фото ==

@@ -8,7 +8,7 @@ Person(rider, "Пользователь", "Фотографирует парко
 Person(operator, "Оператор", "Разбирает спорные фото, ставит удержания")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
-  Container(app, "Мобильное приложение", "iOS / Android", "Камера, SHA-256 файла, загрузка по presigned URL")
+  Container(app, "Мобильное приложение", "iOS / Android", "Камера, SHA-256 и MD5 файла, загрузка по presigned URL")
   Container(console, "Операторская консоль", "Веб-приложение", "Клиент операторского API")
   Container(gateway, "API Gateway", "HTTPS reverse proxy", "Проверка JWT, квоты, маршрут /api/v1/photos/~*~*")
   Container(user_api, "User API", "Kotlin, Spring Boot", "JWKS")
@@ -17,7 +17,7 @@ System_Boundary(platform, "Платформа аренды самокатов") 
     Container(photo_api, "Photo API", "Kotlin, Spring Boot", "Сессии загрузки, presigned URL, метаданные, ссылки просмотра, удержания")
     Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Проверка, превью, дедуп/pHash, публикация статуса, ретенция, удаление, сверка с S3")
     ContainerDb(photo_db, "Photo DB", "PostgreSQL", "photo, photo_processing_job, photo_retention_hold, photo_phash, photo_access_audit, outbox/inbox")
-    ContainerDb(photo_s3, "Photo Object Storage", "S3-совместимое объектное хранилище, регион РФ", "scooter-photos-originals (SSE-KMS, Object Lock), scooter-photos-derivatives")
+    ContainerDb(photo_s3, "Photo Object Storage", "Yandex Object Storage", "scooter-photos-originals (SSE-KMS, Object Lock), scooter-photos-derivatives")
   }
 
   Container(trip_worker, "Trip Saga Worker", "Kotlin, Spring Boot", "Привязывает фото к завершению поездки")

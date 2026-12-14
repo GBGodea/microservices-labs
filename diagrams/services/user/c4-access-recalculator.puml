@@ -1,0 +1,125 @@
+@startuml c4-access-recalculator
+!pragma layout smetana
+title C4 — уровень 4: код компонента AccessRecalculator
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "AccessRecalculator · User Worker · проект Kotlin" {
+  class AccessRecalculator {
+    +recalculate(userId: UUID, causationId: UUID?, now: Instant): UserAccess
+    -visibleChanged(current: UserAccess, decision: AccessDecision): Boolean
+  }
+
+  class AccessInputsReader {
+    +read(userId: UUID, now: Instant): AccessInputs
+  }
+
+  class AccessInputs <<data class>> {
+    accountStatus: AccountStatus
+    profileCompleted: Boolean
+    outstandingDebtMinor: Long
+    openFines: List<FineProjection>
+    activeBlocks: List<BlockType>
+    now: Instant
+  }
+
+  class AccessPolicy <<общая с User API>> {
+    +evaluate(inputs: AccessInputs): AccessDecision
+  }
+
+  class AccessDecision <<data class>> {
+    accessStatus: AccessStatus
+    reasons: Set<AccessReason>
+    canStartTrip: Boolean
+  }
+
+  class UserAccess <<data class>> {
+    userId: UUID
+    accessStatus: AccessStatus
+    reasons: Set<AccessReason>
+    canStartTrip: Boolean
+    accessVersion: Long
+    changedAt: Instant
+    +apply(decision: AccessDecision, now: Instant): UserAccess
+  }
+
+  enum AccessReason {
+    DEBT
+    UNPAID_FINE
+    ADMIN_BLOCK
+    VERIFICATION_REQUIRED
+    ACCOUNT_DELETION_PENDING
+  }
+
+  class UserAccessChanged <<data class>> {
+    eventId: UUID
+    aggregateId: UUID
+    aggregateVersion: Long
+    causationId: UUID?
+    accessStatus: AccessStatus
+    reasons: List<AccessReason>
+    canStartTrip: Boolean
+    effectiveAt: Instant
+    detailReasons: List<AccessReason>
+    +{static} from(access: UserAccess, causationId: UUID?): UserAccessChanged
+  }
+
+  note bottom of AccessRecalculator
+    Вызывается внутри транзакции обработчика
+    (после inbox_message) или планировщика.
+    Сначала блокировка user_access, потом чтение входов:
+    тот же порядок блокировок, что в User API, — нет
+    взаимных блокировок, параллельная транзакция видит
+    все входы. Пересчёт по полному состоянию, а не по дельте:
+    результат не зависит от порядка событий двух топиков.
+  end note
+
+  note bottom of AccessPolicy
+    DEBT: outstandingDebtMinor > 0.
+    UNPAID_FINE: штраф ISSUED или UPHELD
+    с restrict_after ≤ now; APPEALED не ограничивает.
+    DELETED: reasons пуст, canStartTrip = false.
+    CONSENT_REQUIRED здесь не считается:
+    вычисляется при чтении eligibility.
+  end note
+
+  note bottom of UserAccessChanged
+    Только при изменении видимой части статуса:
+    access_version + 1, UPDATE и outbox в одной транзакции.
+    aggregateVersion = access_version.
+    ACCOUNT_DELETION_PENDING идёт только в detailReasons.
+  end note
+}
+
+package "Repositories · User Worker" {
+  interface UserAccessRepository {
+    +lockForUpdate(userId: UUID): UserAccess
+    +update(access: UserAccess): Unit
+  }
+}
+
+package "OutboxWriter · User Worker" {
+  interface OutboxWriter {
+    +append(event: UserAccessChanged): Unit
+  }
+}
+
+AccessRecalculator --> UserAccessRepository : 1. FOR UPDATE строки user_access
+AccessRecalculator --> AccessInputsReader : 2. полное текущее состояние
+AccessInputsReader ..> AccessInputs : собирает
+AccessRecalculator --> AccessPolicy : 3. статус и причины
+AccessPolicy ..> AccessDecision : возвращает
+AccessDecision ..> AccessReason
+UserAccessRepository ..> UserAccess : строка user_access
+AccessRecalculator ..> UserAccessChanged : 4. при изменении
+AccessRecalculator --> OutboxWriter : INSERT outbox_event
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс либо перечисление;
+  стрелка — использование; пунктир — зависимость
+  (создаёт или возвращает).
+  Пакеты Repositories и OutboxWriter — соседние компоненты User Worker,
+  показаны только используемые типы. AccessPolicy — общий модуль с User API.
+endlegend
+@enduml

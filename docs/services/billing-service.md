@@ -8,11 +8,23 @@
 
 Ссылки: [каталог сервисов](../service-catalog.md#7-billing-service), [конвенции API](../api-conventions.md), [хранение данных](../data-storage.md), основной отчёт — [старт и разблокировка](../lab-01.md#52-старт-и-разблокировка), [завершение и оплата](../lab-01.md#53-завершение-и-оплата), [надёжность доставки](../lab-01.md#54-контракты-событий-и-надёжность-доставки), смежные сервисы — [Trip](trip-service.md), [Pricing](pricing-service.md), [Photo](photo-service.md), [Geofence](geofence-service.md), [User](user-service.md).
 
+**Платёжный провайдер (PSP).** Основной — **CloudPayments**, выбран условно: нужно письменное повышение лимита одновременных запросов терминала. Запасной — **ЮKassa**. Выбор и условия описаны в [ADR-004](../adr/ADR-004-external-providers.md), а возможности и ограничения провайдера и то, как сервис их учитывает, — в [§5.1.1](#511-провайдер-cloudpayments-возможности-и-ограничения). Внутренние API и события Billing от провайдера не зависят: форматы, ключи и коды провайдера переводит PSP Client (ACL). Ниже «PSP» означает того провайдера, через которого привязана карта (`payment_method.provider`).
+
+## Сильные стороны сервиса
+
+| Сильная сторона | Чем обеспечена |
+| --- | --- |
+| Деньги не списываются дважды и не теряются | Одна операция PSP на `(tripId, operationType, operationSeq)` фиксируется до вызова провайдера; журнал проводок double-entry только на `INSERT`; тайм-аут PSP — не отказ, а исход `UNKNOWN`, который доводит сверка (инварианты ниже) |
+| Завершение поездки не зависит от платежей | Billing рассчитывает поездку по уже опубликованному `TripEnded`. При полном отказе PSP продолжаются завершения, начисление долга, чтение платежей и штрафов, приём webhook ([§5.3](#53-сводка-деградаций)) |
+| Фоновые расчёты не мешают стартам | Три контейнера с раздельными долями лимита PSP (60 / 30 / 10 %) и независимыми circuit breaker: перегрузка списаний или сверки не отнимает слоты у авторизаций ([§5.1](#51-ограничения-psp-bulkhead-rate-limit-circuit-breaker)) |
+| Провайдер заменяем без изменения контрактов | PSP Client (ACL) переводит форматы и коды провайдера; запасной ЮKassa подключён через тот же ACL; внутренние API и события от провайдера не зависят |
+| Карточные данные вне платформы, финансовые данные в РФ | Только токены PSP (интеграция уровня SAQ A, [§3.2.4](#324-post-apiv1payment-methods--начать-привязку-карты)); журнал и архив ≥ 5 лет в РФ с Object Lock; чеки 54-ФЗ формируются при capture |
+
 Ключевые инварианты сервиса:
 
 | Инвариант | Чем обеспечен |
 | --- | --- |
-| Одна денежная операция PSP на `(tripId, operationType, operationSeq)` | PK `payment_operation (trip_id, operation_type, operation_seq)` + ключ идемпотентности PSP `{tripId}:{op}[:{seq}]` |
+| Одна денежная операция PSP на `(tripId, operationType, operationSeq)` | PK `payment_operation (trip_id, operation_type, operation_seq)` + ссылка `{tripId}:{op}[:{seq}]`, которая уходит в PSP: у CloudPayments `InvoiceId` создающей операции и основа `X-Request-ID` (повтор проверяется поиском по `InvoiceId`, §5.1.1) |
 | Одна авторизация на поездку | строка `(tripId, AUTHORIZE, 1)` в `payment_operation`, вставляется до вызова PSP |
 | Один штраф на свидетельство и версию политики; один ручной штраф на разбор | UNIQUE `fine (violation_evidence_id, fine_policy_version)`; UNIQUE `fine (review_id)` для ручных штрафов по разбору поездки (§3.2.17) |
 | Повторный webhook не создаёт повторной проводки | UNIQUE `psp_webhook_inbox (provider, provider_event_id)` + условный переход операции `REQUESTED/UNKNOWN → SUCCEEDED` в одной транзакции с проводкой |
@@ -27,13 +39,13 @@
 
 | Контейнер | Технология | Ответственность | Единица масштабирования / метрика автоскейлинга | Минимум реплик |
 | --- | --- | --- | --- | --- |
-| **Billing API** (`billing_api`) | Kotlin, Spring Boot | Способы оплаты (сессия привязки у PSP), синхронная авторизация (hold) и её отмена, чтение платежей, штрафы и обжалования, погашение долга, admin-операции, приём webhook PSP с проверкой подписи | Pod; HPA по CPU (цель 60 %) и заполнению bulkhead PSP (цель 70 %) | 3 (по одной на AZ) |
-| **Billing Settlement Worker** (`billing_settlement`) | Kotlin, Spring Kafka | `TripEnded` → аудит подписи snapshot (JWKS Pricing) и расчёт через Pricing → capture / дополнительное списание; долги и повторы по расписанию; возвраты; назначение и списание штрафов; `UserAccessChanged(DELETED)` из `user.access.v1` → деактивация способов оплаты и задания удаления токенов PSP (§3.4) | Pod; HPA по глубине и возрасту готовых заданий `billing_job`, consumer lag `trip.lifecycle.v1` и `user.access.v1`; потолок — квота PSP | 2 |
+| **Billing API** (`billing_api`) | Kotlin, Spring Boot | Способы оплаты (сессия привязки у PSP), синхронная авторизация (hold) и её отмена, чтение платежей, штрафы и обжалования, погашение долга, admin-операции, приём webhook PSP с проверкой подлинности по правилу провайдера | Pod; HPA по CPU (цель 60 %). Заполнение лимита одновременных вызовов PSP — алерт, а не метрика HPA: лимит общий на терминал, новые pod его не увеличивают (§5.1) | 3 (по одной на AZ) |
+| **Billing Settlement Worker** (`billing_settlement`) | Kotlin, Spring Kafka | `TripEnded` → аудит подписи snapshot (JWKS Pricing) и расчёт через Pricing → capture / дополнительное списание; долги и повторы по расписанию; возвраты; назначение и списание штрафов; `UserAccessChanged(DELETED)` из `user.access.v1` → деактивация способов оплаты и задания удаления токенов PSP (§3.4) | Pod; HPA по глубине и возрасту готовых заданий `billing_job`, consumer lag `trip.lifecycle.v1` и `user.access.v1`; потолок — доля лимита одновременных вызовов PSP (§5.1) | 2 |
 | **Billing Reconciliation Worker** (`billing_recon`) | Kotlin, Spring Boot | Обработка webhook-inbox, сверка неизвестных исходов запросом статуса у PSP, снятие поздних и осиротевших hold (статус поездки — по `GET /internal/v1/trips/{tripId}` Trip API), удаление токенов, ежедневная сверка реестра PSP с журналом проводок, создание партиций и архив. Цену не пересчитывает и Pricing не вызывает | Pod; HPA по backlog `psp_webhook_inbox` и возрасту неизвестных исходов; суточные задачи — один лидер (ShedLock) | 2 |
 | **Billing DB** | PostgreSQL 17, Patroni, PgBouncer | Авторизации, операции PSP, платежи, штрафы, способы оплаты, журнал проводок, очередь заданий, inbox webhook, outbox/inbox/idempotency | Вертикально; primary + синхронная реплика в другой AZ + асинхронная read replica; шардирование по `userId` — по триггеру (§4.7) | 1 primary + 2 реплики |
-| **Billing Archive** | Бакет Billing в платформенном архивном хранилище `Archive Store` ([data-storage §6.4](../data-storage.md#64-архивирование-detach--parquet--drop)): S3-совместимое объектное хранилище в РФ, versioning и Object Lock (compliance) на весь срок хранения | Parquet-архив партиций старше горячего окна, сырые webhook и файлы реестров PSP; хранение ≥ 5 лет после отчётного года | Масштабирует хранилище (платформа) | — |
+| **Billing Archive** | Бакет Billing в платформенном архивном хранилище `Archive Store` ([data-storage §6.4](../data-storage.md#64-архивирование-detach--parquet--drop)): S3-совместимое объектное хранилище в РФ (Yandex Object Storage, [ADR-004](../adr/ADR-004-external-providers.md)), versioning и Object Lock (compliance) на весь срок хранения | Parquet-архив партиций старше горячего окна, сырые webhook и файлы реестров PSP; хранение ≥ 5 лет после отчётного года | Масштабирует хранилище (платформа) | — |
 
-Workers отделены от API, потому что у них разный профиль: API держит короткий синхронный путь старта поездки (p99 ≈ секунда, зависит от PSP), Settlement — пакетную работу с повторами, Reconciliation — фоновые и суточные задачи с самым низким приоритетом квоты PSP. Отказ или перегрузка workers не затрагивает авторизацию новых стартов, и наоборот. Публикацию событий выполняет платформенный **Outbox CDC** (Debezium читает `outbox_event` из WAL Billing DB) — собственного relay-процесса у сервиса нет.
+Workers отделены от API, потому что у них разный профиль: API держит короткий синхронный путь старта поездки (p99 ≈ секунда, зависит от PSP), Settlement — пакетную работу с повторами, Reconciliation — фоновые и суточные задачи с самой малой долей лимита PSP. Отказ или перегрузка workers не затрагивает авторизацию новых стартов, и наоборот. Публикацию событий выполняет платформенный **Outbox CDC** (Debezium читает `outbox_event` из WAL Billing DB) — собственного relay-процесса у сервиса нет.
 
 ## 2. Компоненты (C3)
 
@@ -48,13 +60,13 @@ Workers отделены от API, потому что у них разный п
 | PaymentAuthorizationController | `/internal/v1/payment-authorizations/**`; проверка mTLS-идентичности вызывающего (allowlist: `trip-saga-worker`) | AuthorizationService |
 | Public REST Controllers | `/api/v1/payment-methods/**`, `/payments/**`, `/fines/**`, `/debts/**`; `userId` берётся только из JWT | Idempotency Guard, прикладные сервисы |
 | Admin Controllers | `/admin/v1/payments/**`, `/fines/**`, `/fine-policies/**`; RBAC (`FINANCE`, `SUPPORT`, `OPERATOR`, `ADMIN`), аудит действий оператора | Idempotency Guard, FineAppealService, PaymentCommandService |
-| PspWebhookController | `/webhooks/v1/psp/{provider}`: HMAC-подпись и окно времени, `INSERT ... ON CONFLICT DO NOTHING` в `psp_webhook_inbox`, ответ 200 без бизнес-обработки | Repositories |
+| PspWebhookController | `/webhooks/v1/psp/{provider}`: проверка подлинности верификатором провайдера (CloudPayments — HMAC-SHA256 сырого тела; ЮKassa — подписи нет, исход перечитывается у PSP; §3.2.15), `INSERT ... ON CONFLICT DO NOTHING` в `psp_webhook_inbox`, ответ в формате провайдера без бизнес-обработки | Repositories |
 | Idempotency Guard | Таблица `idempotency_record`: тот же ключ и тело → сохранённый ответ; тот же ключ и другое тело → 422 `IDEMPOTENCY_KEY_REUSED` | Billing DB |
 | AuthorizationService | Автомат авторизации; строка операции фиксируется **до** вызова PSP; тайм-аут → `PENDING_RECONCILIATION`; отмена hold | PSP Client, Ledger & Outbox Writer |
 | PaymentMethodService | Сессия привязки карты у PSP, карта по умолчанию, удаление (токен удаляется у PSP асинхронно) | PSP Client, Repositories |
 | PaymentCommandService | Погашение долга (CHARGE по позиции долга), заявки на возврат (исполняет Settlement Worker), чтение платежей | PSP Client, Ledger & Outbox Writer |
 | FineAppealService | Обжалования, решения по ним, ручные штрафы после разбора (`POST /admin/v1/fines`, `source = MANUAL`, §3.2.17), версии `FinePolicy` | Photo API Client, Geofence API Client, Ledger & Outbox Writer |
-| PSP Client (ACL) | Пул «API»: тайм-аут 3 с, bulkhead 64 вызова на pod, rate limiter (доля квоты PSP), circuit breaker; перевод кодов PSP во внутренние `declineCode` | PSP |
+| PSP Client (ACL) | Пул «API»: тайм-аут 3 с, лимит одновременных вызовов (доля общего лимита терминала PSP, §5.1), circuit breaker; адаптеры CloudPayments и ЮKassa; перевод кодов PSP во внутренние `declineCode` | PSP |
 | Photo API Client | `GET /internal/v1/photos/{photoId}`: проверка фото обжалования (владелец, `purpose = FINE_APPEAL`, привязка к штрафу, статус `VALIDATED`); тайм-аут 300 мс, 2 повтора, circuit breaker | Photo API |
 | Geofence API Client | `GET /internal/v1/violation-evidence/{evidenceId}`: детали свидетельства для разбора обжалования и проверки ручного штрафа (`tripId`, `reasonCode`, `cityId`); тайм-аут 1 с, 1 повтор, circuit breaker; недоступность Geofence не блокирует подачу обжалования; `404 EVIDENCE_NOT_FOUND` по свидетельству назначенного штрафа → решение в пользу пользователя (§3.2.12) | Geofence API |
 | Ledger & Outbox Writer | Проводки double-entry через `ledger_post` и `outbox_event` в той же транзакции, что и переход состояния | Repositories |
@@ -64,11 +76,17 @@ Workers отделены от API, потому что у них разный п
 
 1. Trip Saga Worker вызывает `POST /internal/v1/payment-authorizations` с `operationKey = "{tripId}:authorize"`.
 2. Транзакция 1: `INSERT payment_operation (trip_id, 'AUTHORIZE', 1, ...) ON CONFLICT DO NOTHING`. Если строка уже есть — это повтор: тело сравнивается с исходным (`userId`, `amount`, `paymentMethodId`), возвращается текущее состояние авторизации. Иначе в той же транзакции создаётся `payment_authorization` в `REQUESTED` с `in_flight_until = now() + 5 s`; локальные проверки: есть ли непогашенный долг (`user_billing_account`) и активная карта — при отказе сразу `DECLINED` без вызова PSP. Коммит.
-3. Вызов PSP `authorize` с заголовком `Idempotence-Key: {tripId}:authorize` и merchant reference `{tripId}:authorize`, в метаданных `userId` (маршрутизация по шардам, §4.7). Тайм-аут 3 с — меньше тайм-аута вызывающего (4 с), чтобы Billing успел записать исход.
-4. Транзакция 2 по ответу: `authorized` → `AUTHORIZED` (+ `hold_expires_at`, `next_check_at = created_at + 2 ч` — первая проверка осиротевшего hold, §2.3); явный отказ → `DECLINED` + `declineCode`; тайм-аут, обрыв соединения, 5xx после отправки → операция `UNKNOWN`, авторизация `PENDING_RECONCILIATION` (**не** `DECLINED`): дальше её ведёт Reconciliation Worker. Circuit breaker открыт или квота исчерпана — запрос гарантированно не отправлен: операция `NOT_EXECUTED`, ответ 503, повтор с тем же ключом безопасен.
+3. Вызов PSP `authorize` по сохранённому токену. Для CloudPayments это `tokens/auth`: `InvoiceId = {tripId}:authorize`, `AccountId = userId` (маршрутизация по шардам, §4.7), `Token`, `TrInitiatorCode`, `Amount`, заголовок `X-Request-ID: {tripId}:authorize:{sendAttempt}`. Хранение ключа у CloudPayments — 1 ч, поэтому повтор после неизвестного исхода защищает поиск по `InvoiceId`, а не ключ (§5.1.1). Тайм-аут 3 с — меньше тайм-аута вызывающего (4 с), чтобы Billing успел записать исход. API CloudPayments может отвечать до 5 мин, поэтому тайм-аут на старте — обычный случай, а не авария.
+4. Транзакция 2 по ответу: `authorized` → `AUTHORIZED` (+ `psp_authorization_id` = `TransactionId`, по нему потом идут capture и void; `hold_expires_at` — из ответа PSP, если он его отдаёт, как `expires_at` у ЮKassa, иначе момент авторизации + срок hold для типа карты из договора с CloudPayments, §5.1.1; `next_check_at = created_at + 2 ч` — первая проверка осиротевшего hold, §2.3); явный отказ → `DECLINED` + `declineCode`; тайм-аут, обрыв соединения, 5xx после отправки → операция `UNKNOWN`, авторизация `PENDING_RECONCILIATION` (**не** `DECLINED`): дальше её ведёт Reconciliation Worker. Circuit breaker открыт, исчерпан лимит одновременных вызовов или PSP ответил 429 — запрос гарантированно не исполнен: операция `NOT_EXECUTED`, ответ 503, повтор с тем же ключом безопасен.
 5. Если во время вызова пришла отмена (`cancel_requested_at` установлен), а PSP вернул `authorized`, авторизация сразу переходит в `CANCEL_PENDING`, и hold снимается (синхронно или Reconciliation Worker).
 
 Hold не является денежным движением, поэтому проводок не создаёт; проводки появляются при начислении стоимости поездки и при capture (§4.2).
+
+#### 2.1.1 C4: код компонента AuthorizationService
+
+Диаграмма раскрывает компонент внутри Billing API, который обслуживает `POST /internal/v1/payment-authorizations` и отмену hold; имена классов описывают проект Kotlin. Компонент держит инвариант пути старта: одна авторизация на поездку, а тайм-аут PSP — не отказ. `authorize()` не транзакционный: в первой короткой транзакции (`openAttempt`) `INSERT payment_operation (trip_id, 'AUTHORIZE', 1) ON CONFLICT DO NOTHING` отличает новый запрос от повтора (`422 IDEMPOTENCY_KEY_REUSED`, `409 AUTHORIZATION_IN_PROGRESS`), а `AuthorizationPreconditions` отклоняет авторизацию при долге или неактивной карте без вызова PSP. Вызов PSP идёт вне транзакции, PSP Client переводит ответ в `PspAuthorizeResult`. Вторая транзакция (`recordResult`) условно по `version` записывает исход: `Unknown` → `PENDING_RECONCILIATION`, `NotExecuted` → `503 DEPENDENCY_UNAVAILABLE`, и повтор с тем же ключом безопасен. [Исходник PlantUML](../../diagrams/services/billing/c4-authorization-service.puml) · [Авторизация (hold)](#321-post-internalv1payment-authorizations--авторизация-hold-при-старте-поездки)
+
+![C4. Классы AuthorizationService](../../diagrams/rendered/services/billing/c4-authorization-service.svg)
 
 ### 2.2. Billing Settlement Worker
 
@@ -90,7 +108,7 @@ Hold не является денежным движением, поэтому �
 | DunningPolicy | Классификация отказов (мягкий / жёсткий / технический), расписание повторов, перевод в `DEBT`, списание штрафов после окна обжалования | — |
 | RefundExecutor | Исполнение заявок на возврат (`EXECUTE_REFUND`) | PSP Client, Ledger & Outbox Writer |
 | Pricing Client | `POST /internal/v1/price-calculations`; тайм-аут 1 с, 2 повтора, circuit breaker. `GET /internal/v1/signing-keys` — JWKS ключей подписи котировок для аудита snapshot (шаг 2 ниже; [pricing §3.2.6](pricing-service.md#326-get-internalv1signing-keys--ключи-проверки-подписи-котировок-добавлен)): тайм-аут 300 мс, 1 повтор с jitter; кеш JWKS 5 мин, при неизвестном `kid` — принудительное обновление не чаще раза в 30 с; Pricing недоступен → ключи из кеша | Pricing API |
-| PSP Client (ACL) | Пул «workers»: тайм-аут 5 с, bulkhead, rate limiter, circuit breaker; ключ `{tripId}:{op}:{seq}` | PSP |
+| PSP Client (ACL) | Пул «workers»: тайм-аут 5 с, лимит одновременных вызовов (доля лимита терминала, §5.1), circuit breaker; ссылка операции `{tripId}:{op}:{seq}` | PSP |
 | Ledger & Outbox Writer | Проводки и `PaymentStatusChanged` / `FineIssued` / `FineStatusChanged` в outbox | Repositories |
 | Repositories | `trip_settlement`, `billing_job`, `payment_operation`, `payment`, `fine`, `fine_policy_version`, `payment_method`, `user_billing_account` | Billing DB |
 
@@ -103,8 +121,8 @@ Hold не является денежным движением, поэтому �
    - авторизация `AUTHORIZED`, `T > H` → `CAPTURE H`, затем `CHARGE (T − H)` по токену той же карты (merchant-initiated);
    - `T = 0` → `VOID` hold, платёж `CAPTURED` с нулевой суммой;
    - hold недоступен (`CANCELLED`, истёк у PSP, `authorizationId` неизвестен) → `CHARGE T` по карте по умолчанию.
-4. **Capture.** Транзакция: `payment_operation (tripId, CAPTURE, 1)` в `REQUESTED`, stage `SETTLING`. Вызов PSP с `Idempotence-Key: {tripId}:capture:1`. Успех → `SUCCEEDED`, авторизация `CAPTURED`, проводка `Dr PSP_CLEARING / Cr USER_RECEIVABLE`. Тайм-аут → `UNKNOWN` (решает Reconciliation Worker, повторно вслепую не отправляется). Отказ capture (hold истёк) → переход к `CHARGE T`.
-5. **Дополнительное списание** (если `T > H`): `payment_operation (tripId, CHARGE, 1)`, ключ `{tripId}:charge:1`, далее как в шаге 4.
+4. **Capture.** Транзакция: `payment_operation (tripId, CAPTURE, 1)` в `REQUESTED`, stage `SETTLING`. Вызов PSP: у CloudPayments `payments/confirm` по `TransactionId` авторизации, `Amount = T` (не больше `H`), в `JsonData` — данные чека 54-ФЗ из `price_lines` (чек двухстадийного платежа формируется при подтверждении), `X-Request-ID: {tripId}:capture:1:{sendAttempt}`. Успех → `SUCCEEDED`, авторизация `CAPTURED`, проводка `Dr PSP_CLEARING / Cr USER_RECEIVABLE`. Тайм-аут → `UNKNOWN` (решает Reconciliation Worker, повторно вслепую не отправляется). Отказ capture (hold истёк) → переход к `CHARGE T`.
+5. **Дополнительное списание** (если `T > H`): `payment_operation (tripId, CHARGE, 1)`, ключ `{tripId}:charge:1`, далее как в шаге 4. У CloudPayments это `tokens/charge` с `InvoiceId = {tripId}:charge:1` и признаком merchant-initiated в `TrInitiatorCode`; на сумму `T − H` — отдельный чек. Capture больше суммы hold не описан ни у одного из проверенных провайдеров, поэтому превышение всегда идёт отдельным `CHARGE`.
 6. **Итог.** Всё списано → `payment CAPTURED`, stage `SETTLED`, `PaymentStatusChanged(CAPTURED)`. Отказ эмитента → DunningPolicy:
    - мягкий отказ (`INSUFFICIENT_FUNDS`, `LIMIT_EXCEEDED`, `DO_NOT_HONOR`) → `RETRYING`, повторы через 1 ч и 6 ч;
    - жёсткий отказ (`CARD_EXPIRED`, `CARD_BLOCKED`, `FRAUD_SUSPECTED`, `AUTHENTICATION_REQUIRED`) или исчерпание мягких повторов → `DEBT`: `outstanding_minor` и `user_billing_account.outstanding_debt_minor` увеличиваются в той же транзакции, `PaymentStatusChanged(DEBT, outstandingDebtMinor)` — по нему User Worker ограничивает новые старты;
@@ -112,7 +130,7 @@ Hold не является денежным движением, поэтому �
    - технический сбой (PSP 5xx до исполнения, 429, открытый circuit breaker) **не является отказом**: платёж остаётся `PENDING`, задание откладывается; пользователь не получает долг из-за сбоя PSP. `PENDING` дольше 24 ч → алерт.
 7. **Повторы списания долга.** Задание `RETRY_CHARGE:{tripId}:{seq}` создаётся с заранее выделенным `operation_seq` (счётчик `trip_settlement.next_charge_seq` под блокировкой строки) — повтор шага использует тот же `seq` и тот же ключ PSP. Успех → `payment PAID`, долг уменьшается, `PaymentStatusChanged(PAID)`.
 8. **Штрафы.** Задание `CHARGE_FINE:{fineId}` срабатывает в `fine.charge_after` (окно обжалования, 7 суток условно) для штрафов в `ISSUED` и сразу после решения `UPHELD`. Создаётся `payment (FINE)` и `CHARGE` по карте; успех → `fine PAID` + `FineStatusChanged(PAID)`; отказ → `DEBT` по тем же правилам. Перед списанием под блокировкой строки штрафа проверяется, что он не `APPEALED`/`CANCELLED`.
-9. **Возвраты.** Заявка из `POST /admin/v1/payments/{paymentId}/refunds` (или отмена уже оплаченного штрафа) создаёт `payment (REFUND, PENDING)` и задание `EXECUTE_REFUND`; RefundExecutor вызывает PSP с ключом `{tripId}:refund:{seq}`; успех → `REFUNDED`, проводка `Dr REFUNDS_CONTRA / Cr PSP_CLEARING`, у исходного платежа растёт `refunded_minor` (полный возврат → статус `REFUNDED`).
+9. **Возвраты.** Заявка из `POST /admin/v1/payments/{paymentId}/refunds` (или отмена уже оплаченного штрафа) создаёт `payment (REFUND, PENDING)` и задание `EXECUTE_REFUND`; RefundExecutor вызывает PSP с ключом `{tripId}:refund:{seq}` (у CloudPayments возврат адресуется `TransactionId` исходной операции, ссылка `{tripId}:refund:{seq}` нужна для поиска и сверки; чек возврата — отдельный); успех → `REFUNDED`, проводка `Dr REFUNDS_CONTRA / Cr PSP_CLEARING`, у исходного платежа растёт `refunded_minor` (полный возврат → статус `REFUNDED`).
 
 **Что происходит при повторе события и сбоях на каждом шаге:**
 
@@ -121,11 +139,17 @@ Hold не является денежным движением, поэтому �
 | Тот же `TripEnded` (тот же `eventId`) после ребаланса / повторной доставки | `INSERT inbox_message` конфликтует → событие подтверждается без действий |
 | `TripEnded` для той же поездки с другим `eventId` (переиздание, replay из DLQ) | `trip_settlement` `ON CONFLICT (trip_id) DO NOTHING`, задание `SETTLE_TRIP:{tripId}` уже есть (UNIQUE `dedup_key`), штраф — UNIQUE `(violation_evidence_id, fine_policy_version)` → ничего не создаётся повторно |
 | Падение после вызова Pricing до коммита | Расчёт детерминирован и идемпотентен по `tripId` → повтор даёт тот же `calculationId` и итог; сохранение условное (`WHERE stage = 'RECEIVED'`) |
-| Падение между коммитом `REQUESTED` и отправкой в PSP или до записи ответа | Строка `REQUESTED` старше 60 с подхватывается Reconciliation Worker: запрос статуса по ключу; PSP не знает операцию → `NOT_EXECUTED` → задание повторяет отправку **с тем же ключом**; знает → исход применяется без повторной отправки |
+| Падение между коммитом `REQUESTED` и отправкой в PSP или до записи ответа | Строка `REQUESTED` старше 60 с подхватывается Reconciliation Worker: поиск операции у PSP по ссылке (CloudPayments — `v2/payments/find` по `InvoiceId`, §5.1.1). Найдена → исход применяется без повторной отправки. Не найдена → `NOT_EXECUTED` ставится только после `requested_at + 10 мин`: API CloudPayments может обрабатывать запрос до 5 мин, и ранний ответ «не найдено» не доказывает неисполнение. После этого задание повторяет отправку с той же ссылкой (`InvoiceId`) и новым `X-Request-ID` (`send_attempts + 1`) |
 | Тайм-аут capture/charge | `UNKNOWN`; Settlement не отправляет повторно, ждёт сверки; задание спит до появления исхода |
 | Webhook и синхронный ответ о той же операции пришли одновременно | Оба делают условный `UPDATE ... WHERE status IN ('REQUESTED','UNKNOWN')`; выигравший пишет проводку и событие, проигравший обновляет 0 строк → дублей проводок нет |
 | Новая версия `FinePolicy` опубликована после поездки | Версия выбирается по `endedAt`, а публикация задним числом запрещена (`effectiveFrom > now()`), поэтому replay выбирает ту же версию |
 | Повтор списания долга одновременно с ручным погашением пользователем | Оба выделяют `operation_seq` под блокировкой строки `trip_settlement` и проверяют `outstanding_minor > 0`; второй видит погашенный долг или 409 `DEBT_PAYMENT_IN_PROGRESS` |
+
+#### 2.2.1 C4: код компонента SettlementProcessor
+
+Диаграмма раскрывает компонент внутри Billing Settlement Worker, который ведёт задание `SETTLE_TRIP` от `TripSettlement` в `RECEIVED` до `SETTLED` или `DEBT`; имена классов описывают проект Kotlin. Компонент гарантирует, что каждый денежный эффект поездки исполняется у PSP один раз и попадает в журнал одной проводкой: `CapturePlanner` строит план из `CaptureHold`, `ChargeCard` и `VoidHold` с заранее заданным ключом PSP, а `operationSeq` для `CHARGE` выделяется под блокировкой строки `trip_settlement`. Сетевые вызовы идут только вне транзакций БД: `markPriced` (`WHERE stage = 'RECEIVED'`) фиксирует цену вместе с начислением, строка `payment_operation` в `REQUESTED` коммитится до вызова PSP. После вызова `completeOperation` (`WHERE status IN ('REQUESTED','UNKNOWN')`) одной транзакцией записывает исход, платёж, проводку и `PaymentStatusChanged`; тайм-аут оставляет `UNKNOWN` до сверки. `DunningPolicy` отличает мягкий, жёсткий и технический отказ, поэтому сбой PSP не создаёт долг. [Исходник PlantUML](../../diagrams/services/billing/c4-settlement-processor.puml) · [DDL](#43-ddl)
+
+![C4. Классы SettlementProcessor](../../diagrams/rendered/services/billing/c4-settlement-processor.svg)
 
 ### 2.3. Billing Reconciliation Worker
 
@@ -136,16 +160,16 @@ Hold не является денежным движением, поэтому �
 | Компонент | Ответственность | Ключевые зависимости |
 | --- | --- | --- |
 | WebhookInboxPoller | Выбирает `psp_webhook_inbox` в `RECEIVED` пачками по 100 (`FOR UPDATE SKIP LOCKED`), повтор с backoff, после 10 попыток — `FAILED` и алерт | Repositories, PspEventTranslator |
-| PspEventTranslator (ACL) | Формат провайдера → внутренний исход операции; находит операцию по merchant reference `{tripId}:{op}[:{seq}]` (это PK `payment_operation` с pruning по `trip_id`), привязку карты — по `psp_binding_id`; неизвестная ссылка → запрос статуса у PSP, затем `IGNORED` | PSP Client, OperationOutcomeApplier |
+| PspEventTranslator (ACL) | Формат провайдера → внутренний исход операции; находит операцию по merchant reference `{tripId}:{op}[:{seq}]` (у CloudPayments — `InvoiceId`; это PK `payment_operation` с pruning по `trip_id`). Capture и void собственной ссылки не имеют, их уведомление относится к транзакции авторизации: `tripId` берётся из её `InvoiceId`, операция — по `(trip_id, operation_type)` (поля уведомлений проверить на тестовом терминале). Привязка карты находится по `psp_binding_id`; неизвестная ссылка → запрос статуса у PSP, затем `IGNORED` | PSP Client, OperationOutcomeApplier |
 | OperationOutcomeApplier | Монотонный автомат: условный переход операции, авторизации, платежа, способа оплаты; проводки и события в той же транзакции; противоречие (у нас `DECLINED`, PSP сообщает `SUCCEEDED`) → `recon_discrepancy` + алерт `FINANCE` | Ledger & Outbox Writer |
-| UnknownOutcomeReconciler | Операции `UNKNOWN` и зависшие `REQUESTED` (> 60 с), авторизации `PENDING_RECONCILIATION`: `GET` статуса у PSP по ключу идемпотентности; расписание 5 с, 15 с, 30 с, 1 мин, 5 мин, далее каждые 15 мин до 48 ч, затем ручной разбор | PSP Client, OperationOutcomeApplier |
+| UnknownOutcomeReconciler | Операции `UNKNOWN` и зависшие `REQUESTED` (> 60 с), авторизации `PENDING_RECONCILIATION`: поиск операции у PSP по ссылке, а не по ключу идемпотентности, потому что ключ живёт меньше окна сверки. CloudPayments: `v2/payments/find` по `InvoiceId`; для `CAPTURE`/`VOID` — статус транзакции авторизации. `find` возвращает только последнюю операцию с данным `InvoiceId`, поэтому ссылка уникальна для каждой создающей операции (`AUTHORIZE`, `CHARGE`, `REFUND`). ЮKassa: повтор запроса с тем же `Idempotence-Key` не позже 23 ч, далее `GET /v3/payments` по времени и статусу с сопоставлением по сохранённым полям. «Не найдено» означает `NOT_EXECUTED` только после `requested_at + 10 мин` (§2.2). Расписание 5 с, 15 с, 30 с, 1 мин, 5 мин, далее каждые 15 мин до 48 ч, затем ручной разбор | PSP Client, OperationOutcomeApplier |
 | HoldJanitor | `CANCEL_PENDING` → `VOID` до подтверждения; **поздний hold** (PSP авторизовал после того, как мы зафиксировали `DECLINED`/`CANCELLED`) → немедленный `VOID`; **осиротевший hold** (`AUTHORIZED`, нет `trip_settlement`, подошёл `next_check_at`) → решение по фактическому статусу поездки из Trip `GET /internal/v1/trips/{tripId}` (таблица ниже), а не по возрасту hold; задания `DELETE_PSP_TOKEN` (удаление токена у PSP после удаления карты или аккаунта) | PSP Client, Trip API Client, OperationOutcomeApplier |
 | Trip API Client | `GET /internal/v1/trips/{tripId}` → `{tripId, userId, status, authorizationId, startedAt, endedAt}`; mTLS, allowlist Trip — `billing-reconciliation-worker`; тайм-аут 300 мс, 2 повтора, circuit breaker (открыт или 503 → проверка откладывается до следующего прохода, hold не трогается) ([trip-service.md §3.2.7](trip-service.md#327-get-internalv1tripstripid--статус-поездки-для-сверки-hold-добавлен)) | Trip API |
 | Ledger & Outbox Writer | Проводки и `PaymentStatusChanged` / `FineStatusChanged`: в том числе `FineStatusChanged(PAID)`, когда исход операции `CHARGE` по платежу `FINE` (задание `CHARGE_FINE`, исход `UNKNOWN` после тайм-аута) устанавливается по webhook или запросом статуса у PSP. Поэтому Reconciliation Worker — продюсер `billing.fine.v1` наравне с Settlement Worker и Billing API (§3.3) | Repositories |
-| RegistryLoader | Ежедневно скачивает реестр PSP (SFTP/HTTPS), сохраняет исходный файл с SHA-256 в Billing Archive, разбирает в `psp_registry_line` | PSP Client, Billing Archive |
+| RegistryLoader | Ежедневно скачивает реестр PSP (канал — по договору с провайдером), сохраняет исходный файл с SHA-256 в Billing Archive, разбирает в `psp_registry_line` | PSP Client, Billing Archive |
 | RegistryReconciler | Сверка реестра за сутки: строки ↔ `payment_operation` ↔ проводки `PSP_CLEARING`; проводки комиссий (`PSP_FEES`) и выплат (`BANK_SETTLEMENT`); пробная оборотно-сальдовая ведомость (Σ D = Σ C); расхождения → `recon_discrepancy` | Ledger & Outbox Writer, Recon Metrics |
 | PartitionArchiver | Создаёт партиции на 3 месяца вперёд; выгружает партиции старше горячего окна в Parquet с манифестом SHA-256, проверяет число строк, `DETACH PARTITION CONCURRENTLY`, `DROP`; чистит `psp_webhook_inbox` и выгружает сырые webhook | Billing DB, Billing Archive |
-| PSP Client (ACL) | Пул «recon»: низший приоритет квоты PSP, rate limiter, circuit breaker, тайм-аут 5 с | PSP |
+| PSP Client (ACL) | Пул «recon»: наименьшая доля лимита одновременных вызовов PSP, circuit breaker, тайм-аут 5 с | PSP |
 | Repositories | Доступ к таблицам Billing DB | Billing DB |
 | Recon Metrics | Возраст старейшего неизвестного исхода, backlog inbox, доля сопоставленных строк реестра, число открытых расхождений | Micrometer / Prometheus |
 
@@ -164,7 +188,7 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 | `404 TRIP_NOT_FOUND` | Автоматического решения нет: `recon_discrepancy` + кейс `FINANCE` |
 | `503`, тайм-аут, открытый circuit breaker | Hold не трогается, `next_check_at = now() + 5 мин` |
 
-Сверка снимает hold только по факту из Trip, поэтому незавершённая поездка не теряет hold из-за сверки. Если hold истекает у PSP раньше конца поездки (`hold_expires_at`, условно около 7 суток), Settlement списывает сумму `CHARGE` по карте (§2.2, шаг 3).
+Сверка снимает hold только по факту из Trip, поэтому незавершённая поездка не теряет hold из-за сверки. Если hold истекает у PSP раньше конца поездки (`hold_expires_at`, у CloudPayments до 7 суток в зависимости от типа карты), Settlement списывает сумму `CHARGE` по карте (§2.2, шаг 3). Автоподтверждение двухстадийных платежей через N дней в настройках терминала CloudPayments **выключено**: иначе осиротевший hold был бы списан без решения Billing и без проводки.
 
 **Ежедневная сверка реестра (T+1, после получения реестра PSP):**
 
@@ -173,6 +197,12 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 3. Строка без операции → `MISSING_IN_BILLING` (например, операция, о которой мы не узнали из-за потерянного ответа и webhook) — исход применяется через OperationOutcomeApplier, если операция находится, иначе кейс `FINANCE`. Операция `SUCCEEDED` у нас без строки в реестре за T и T+1 → `MISSING_IN_REGISTRY`.
 4. Проводки: `Dr PSP_FEES / Cr PSP_CLEARING` (комиссии), `Dr BANK_SETTLEMENT / Cr PSP_CLEARING` (выплата по реестру). После сверки сальдо `PSP_CLEARING` по провайдеру должно совпадать с «деньгами в пути» по данным PSP.
 5. Проверка Σ D = Σ C по всем проводкам дня (страховка поверх `ledger_post`); нарушение → `LEDGER_IMBALANCE`, алерт высшего приоритета.
+
+#### 2.3.1 C4: код компонента OperationOutcomeApplier
+
+Диаграмма раскрывает компонент внутри Billing Reconciliation Worker, через который проходят все установленные исходы операций PSP: из webhook, запроса статуса, HoldJanitor и сверки реестра; имена классов описывают проект Kotlin. Компонент держит инвариант «повторный или параллельный исход не создаёт второй проводки»: `OperationTransitions` разрешает только монотонные переходы (`SUCCEEDED` и `DECLINED` финальны), а `completeOperation` — условный `UPDATE ... WHERE status IN ('REQUESTED','UNKNOWN')`, который выигрывает только один из конкурирующих источников. Проигравший получает `AlreadyApplied`, а противоречие (у нас `DECLINED`, PSP сообщает `SUCCEEDED`) — `Discrepancy` с записью в `recon_discrepancy` и алертом `FINANCE`. Граница транзакции — метод `apply()`: переход операции, авторизации или платежа, проводка и `PaymentStatusChanged` / `FineStatusChanged(PAID)` в outbox фиксируются одним коммитом. [Исходник PlantUML](../../diagrams/services/billing/c4-operation-outcome-applier.puml) · [DDL](#43-ddl)
+
+![C4. Классы OperationOutcomeApplier](../../diagrams/rendered/services/billing/c4-operation-outcome-applier.svg)
 
 ## 3. API
 
@@ -196,7 +226,7 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 | POST | `/api/v1/fines/{fineId}/appeals` | public | Мобильное приложение | JWT пользователя | `Idempotency-Key` + одно обжалование на штраф |
 | GET | `/api/v1/debts` *(добавлен)* | public | Мобильное приложение | JWT пользователя | безопасный |
 | POST | `/api/v1/debts/payments` | public | Мобильное приложение | JWT пользователя | `Idempotency-Key` |
-| POST | `/webhooks/v1/psp/{provider}` | webhook | PSP через Gateway | HMAC-подпись + окно времени, IP allowlist на Gateway | `(provider, provider_event_id)` |
+| POST | `/webhooks/v1/psp/{provider}` | webhook | PSP через Gateway | Верификатор провайдера (CloudPayments — HMAC-SHA256 тела; ЮKassa — перечитывание объекта у PSP) + IP allowlist на Gateway | `(provider, provider_event_id)` |
 | POST | `/admin/v1/payments/{paymentId}/refunds` | admin | Админ-клиент | `FINANCE` | `Idempotency-Key` |
 | GET | `/admin/v1/payments` *(добавлен)* | admin | Админ-клиент | `SUPPORT`, `FINANCE` | безопасный |
 | GET | `/admin/v1/fines` | admin | Админ-клиент | `OPERATOR`, `SUPPORT`, `FINANCE` | безопасный |
@@ -285,11 +315,11 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 | 404 | `PAYMENT_METHOD_NOT_FOUND` | Указанный `paymentMethodId` не принадлежит пользователю |
 | 409 | `AUTHORIZATION_IN_PROGRESS` | Повтор пришёл, пока первый вызов PSP ещё выполняется (`in_flight_until > now()`); `Retry-After: 1` |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Тот же `operationKey` с другим `userId`/`amount`/`paymentMethodId` |
-| 503 | `DEPENDENCY_UNAVAILABLE` | Circuit breaker PSP открыт или квота PSP исчерпана — запрос в PSP **не отправлялся**; повтор с тем же ключом безопасен; `Retry-After` |
+| 503 | `DEPENDENCY_UNAVAILABLE` | Circuit breaker PSP открыт, исчерпан лимит одновременных вызовов PSP или PSP ответил 429 — запрос в PSP **не исполнен**; повтор с тем же ключом безопасен; `Retry-After` |
 
 Идемпотентность и конкурентность: уникальность — PK `(trip_id, 'AUTHORIZE', 1)` в `payment_operation`; к PSP уходит ключ `{tripId}:authorize`, поэтому даже повторная отправка не создаст второй hold. Параллельные дубли не держат блокировку строки во время вызова PSP: «аренда» `in_flight_until` на 5 с, второй запрос получает 409. Бизнес-отказ — это `201` со статусом `DECLINED`, а не 4xx.
 
-Целевой p99 ≤ 1,5 с (при p99 PSP ≤ 1,2 с, условно); собственный тайм-аут PSP 3 с; тайм-аут вызывающего (Trip Saga Worker) — 4 с, без повторов внутри попытки ([конвенции §11](../api-conventions.md#11-межсервисные-вызовы-тайм-ауты-повторы-circuit-breaker)): он больше тайм-аута PSP, чтобы Billing успел записать исход и вернуть `PENDING_RECONCILIATION`, а не обрыв. Если вызывающий всё же оборвал запрос, исход он узнаёт тем же опросом `GET` (§3.2.3).
+Целевой p99 ≤ 1,5 с (при p99 PSP ≤ 1,2 с, условно); собственный тайм-аут PSP 3 с; тайм-аут вызывающего (Trip Saga Worker) — 4 с, без повторов внутри попытки ([конвенции §11](../api-conventions.md#11-межсервисные-вызовы-тайм-ауты-повторы-circuit-breaker)): он больше тайм-аута PSP, чтобы Billing успел записать исход и вернуть `PENDING_RECONCILIATION`, а не обрыв. Если вызывающий всё же оборвал запрос, исход он узнаёт тем же опросом `GET` (§3.2.3). Hold ставится только по карте: у ЮKassa для СБП hold нет, у CloudPayments hold по СБП не описан (§5.1.1).
 
 #### 3.2.2. `POST /internal/v1/payment-authorizations/{authorizationId}/cancel` — отмена hold
 
@@ -385,6 +415,8 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 
 Идемпотентность: повтор с тем же ключом возвращает ту же сессию (ключ PSP = `{paymentMethodId}:bind`). Целевой p99 ≤ 1,5 с; тайм-аут клиента 10 с.
 
+Как привязка выглядит у провайдеров. CloudPayments выдаёт токен после первой оплаты или авторизации, поэтому привязка — авторизация на 1 ₽ (`InvoiceId = {paymentMethodId}:bind`) на странице или в SDK провайдера. Токен, маска и срок действия приходят в уведомлении. Затем Reconciliation Worker снимает эту авторизацию отменой; шаг отмены в документации CloudPayments для этого сценария не описан и подтверждается на тестовом терминале. Токен CloudPayments работает только на терминале (`publicId`), где получен, поэтому терминал сохраняется в `payment_method.psp_terminal_id`, и все операции по карте идут через него (перенос токенов на другой терминал — через поддержку провайдера). Запасной провайдер ЮKassa привязывает способ оплаты на нулевую сумму.
+
 #### 3.2.5. `GET /api/v1/payment-methods` — список карт
 
 Параметры: нет (активных и ожидающих карт ≤ 5, пагинация не нужна; `nextCursor` всегда `null`). Ответ `200 OK`:
@@ -462,7 +494,7 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 
 #### 3.2.9. `GET /api/v1/payments/{paymentId}` — детали платежа
 
-Ответ `200 OK`: поля из списка плюс строки расчёта цены, попытки списания и ссылка на фискальный чек (формирует PSP/ОФД по 54-ФЗ):
+Ответ `200 OK`: поля из списка плюс строки расчёта цены, попытки списания и ссылки на фискальные чеки по 54-ФЗ. Чек формирует касса провайдера по данным, которые Billing передаёт в операции; у CloudPayments для двухстадийного платежа — при подтверждении (capture), данные чека в `JsonData` метода `confirm`. Доплата `CHARGE` и возврат получают отдельные чеки, поэтому ссылка хранится у каждой успешной попытки (`attempts[].receiptUrl`), а `receiptUrl` верхнего уровня — чек первой успешной операции:
 
 ```json
 {
@@ -478,7 +510,7 @@ Reconciliation Worker не пересчитывает цену и не вызы�
     { "code": "RIDE_MINUTES", "quantity": 29, "amount": { "amountMinor": 20300, "currency": "RUB" } }
   ],
   "attempts": [
-    { "operation": "CAPTURE", "seq": 1, "status": "SUCCEEDED", "amount": { "amountMinor": 20000, "currency": "RUB" }, "at": "2026-11-05T08:41:08Z" },
+    { "operation": "CAPTURE", "seq": 1, "status": "SUCCEEDED", "amount": { "amountMinor": 20000, "currency": "RUB" }, "at": "2026-11-05T08:41:08Z", "receiptUrl": "https://receipts.psp.example/r/7f3a9c" },
     { "operation": "CHARGE", "seq": 1, "status": "DECLINED", "declineCode": "INSUFFICIENT_FUNDS", "amount": { "amountMinor": 5300, "currency": "RUB" }, "at": "2026-11-05T08:41:09Z" }
   ],
   "nextRetryAt": "2026-11-06T08:41:09Z",
@@ -589,7 +621,7 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 
 #### 3.2.14. `POST /api/v1/debts/payments` — погасить долг
 
-Назначение: пользователь сам гасит позицию долга (обычно она одна: после первого `DEBT` User Worker запрещает новые старты). Создаётся платёж `DEBT_REPAYMENT`, PSP-операция `CHARGE` с очередным `operation_seq` по поездке долга. Это платёж по инициативе клиента — PSP может потребовать 3-D Secure.
+Назначение: пользователь сам гасит позицию долга (обычно она одна: после первого `DEBT` User Worker запрещает новые старты). Создаётся платёж `DEBT_REPAYMENT`, PSP-операция `CHARGE` с очередным `operation_seq` по поездке долга. Это платёж по инициативе клиента — PSP может потребовать 3-D Secure. Сейчас списание идёт только по сохранённой карте. СБП в этом эндпоинте допустим как будущее расширение, потому что hold здесь не нужен, но в текущий контракт он не входит.
 
 Заголовки: `Authorization`, `Idempotency-Key`, `traceparent`.
 
@@ -634,7 +666,16 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 
 Назначение: принять уведомление PSP (авторизация, capture, charge, refund, void, привязка карты, чарджбэк) и **быстро** ответить 200; бизнес-обработка — асинхронно в Reconciliation Worker. Gateway маршрутизирует путь без JWT, применяет IP allowlist провайдера, лимит тела 64 КБ и отдельную квоту.
 
-Параметр пути: `provider` — код провайдера из конфигурации. Заголовки: `X-Psp-Signature: t=<unix>,kid=<keyId>,v1=<hex(HMAC-SHA256(secret[kid], t + "." + rawBody))>`, `Content-Type: application/json`. Тело — формат провайдера; Billing из него обязательно извлекает `provider_event_id` и `event_type`:
+Параметр пути: `provider` — код провайдера из конфигурации (`cloudpayments`, `yookassa`). Тело и заголовки задаёт провайдер, общего формата подписи нет. Проверку выполняет верификатор провайдера по сырому телу запроса:
+
+| Провайдер | Проверка подлинности | Ответ, который ждёт провайдер | Повторы доставки у провайдера |
+| --- | --- | --- | --- |
+| CloudPayments (основной) | HMAC-SHA256 сырого тела (UTF-8) ключом API Secret, base64; сравнивается с `X-Content-HMAC` (URL decoded) или `Content-HMAC` (URL encoded), за постоянное время; при ротации проверяются два секрета | HTTP 200 с телом `{"code":0}`; любой другой ответ или `code ≠ 0` вызывает повтор | До 100 попыток с интервалами 1, 2, 5, 10, 30 мин; тайм-аут ответа 30 с |
+| ЮKassa (запасной) | Подписи нет: IP allowlist на Gateway, а перед применением исхода Reconciliation Worker перечитывает объект платежа через API PSP (`signature_kid = NULL`) | HTTP 200 | Доставка продолжается 24 ч от события; число и интервал повторов не указаны |
+
+Метки времени в подписи CloudPayments нет, поэтому свежесть уведомления по времени не проверяется. От повторного проигрывания защищают дедупликация inbox, монотонный OperationOutcomeApplier (повтор не создаёт проводки) и IP allowlist. `provider_event_id` собирается из полей уведомления: у CloudPayments `{TransactionId}:{тип уведомления}`, у ЮKassa — из id объекта и типа события. Отдельный id события ни у одного провайдера в проверенной документации не найден, ключ подтверждается на тестовом терминале. Если дедупликация пропустит дубль, второй проводки всё равно не будет: переход операции условный.
+
+Ниже — нормализованный вид события после ACL (PspEventTranslator), а не сырое тело провайдера. Billing обязательно извлекает `provider_event_id` и `event_type`:
 
 ```json
 {
@@ -652,18 +693,18 @@ Reconciliation Worker не пересчитывает цену и не вызы�
 }
 ```
 
-Обработка в API: проверка подписи (сравнение за постоянное время, поддержка двух активных `kid` для ротации секрета) и окна `|now − t| ≤ 5 мин` (защита от replay); `INSERT INTO psp_webhook_inbox ... ON CONFLICT (provider, provider_event_id) DO NOTHING`; ответ.
+Обработка в API: проверка подлинности верификатором провайдера; `INSERT INTO psp_webhook_inbox ... ON CONFLICT (provider, provider_event_id) DO NOTHING`; ответ.
 
-Ответ `200 OK` — и для нового события, и для дубля: `{ "status": "accepted" }`.
+Ответ `200 OK` — и для нового события, и для дубля, в формате провайдера: `{"code":0}` для CloudPayments, пустое тело для ЮKassa.
 
 | HTTP | code | Условие |
 | --- | --- | --- |
-| 400 | `MALFORMED_PAYLOAD` | Не JSON или нет id/типа события (алерт: PSP будет повторять) |
-| 401 | `INVALID_SIGNATURE` | Подпись не сошлась или `t` вне окна |
+| 400 | `MALFORMED_PAYLOAD` | Тело не разбирается или нет id/типа события (алерт: PSP будет повторять) |
+| 401 | `INVALID_SIGNATURE` | HMAC CloudPayments не сошёлся ни с одним активным секретом |
 | 404 | `UNKNOWN_PROVIDER` | Провайдер не сконфигурирован |
 | 503 | `DEPENDENCY_UNAVAILABLE` | Billing DB недоступна — PSP повторит доставку |
 
-Webhook — сигнал, а не единственный источник истины: при пропуске webhook исход всё равно установят UnknownOutcomeReconciler и суточная сверка реестра. Целевой p99 ≤ 100 мс (одна вставка); тайм-аут на стороне PSP обычно 5–10 с.
+Webhook — сигнал, а не единственный источник истины: при пропуске webhook исход всё равно установят UnknownOutcomeReconciler и суточная сверка реестра. Целевой p99 ≤ 100 мс (одна вставка); тайм-аут на стороне PSP — 30 с у CloudPayments, тайм-аут Gateway к upstream — 5 с.
 
 #### 3.2.16. Admin-эндпоинты
 
@@ -891,6 +932,7 @@ CREATE TABLE payment_method (
   provider          text NOT NULL,
   status            text NOT NULL CHECK (status IN ('PENDING_CONFIRMATION','ACTIVE','FAILED','EXPIRED','REMOVED')),
   psp_binding_id    text NOT NULL,                       -- id сессии привязки у PSP
+  psp_terminal_id   text NOT NULL,                       -- терминал PSP (publicId CloudPayments): токен работает только на нём
   psp_token_enc     bytea,                               -- токен PSP, envelope-шифрование ключом KMS; NULL после REMOVED
   card_brand        text,
   card_last4        char(4) CHECK (card_last4 ~ '^[0-9]{4}$'),
@@ -933,9 +975,9 @@ CREATE TABLE payment_authorization (
                                                          'CANCEL_PENDING','CANCELLED','CAPTURED')),
   decline_code         text,
   psp_provider         text   NOT NULL,
-  psp_authorization_id text,
+  psp_authorization_id text,                             -- TransactionId CloudPayments / payment_id ЮKassa; пишется сразу после первого ответа, адресует capture и void
   captured_minor       bigint CHECK (captured_minor BETWEEN 0 AND amount_minor),
-  hold_expires_at      timestamptz,
+  hold_expires_at      timestamptz,                      -- из ответа PSP (expires_at ЮKassa) или момент авторизации + срок hold для типа карты по договору (CloudPayments, ≤ 7 сут)
   cancel_requested_at  timestamptz,
   cancel_reason        text,
   in_flight_until      timestamptz,                      -- «аренда» вызова PSP против параллельного дубля
@@ -959,10 +1001,11 @@ CREATE TABLE payment_operation (
   payment_id       uuid,
   amount_minor     bigint   NOT NULL CHECK (amount_minor >= 0),
   currency         char(3)  NOT NULL,
-  idempotency_key  text     NOT NULL,                    -- '{tripId}:authorize', '{tripId}:capture:1', '{tripId}:charge:2'
+  idempotency_key  text     NOT NULL,                    -- '{tripId}:authorize', '{tripId}:capture:1', '{tripId}:charge:2'; для AUTHORIZE/CHARGE/REFUND = merchant reference (InvoiceId CloudPayments), X-Request-ID = idempotency_key || ':' || send_attempts
   psp_provider     text     NOT NULL,
   status           text     NOT NULL CHECK (status IN ('REQUESTED','UNKNOWN','SUCCEEDED','DECLINED','NOT_EXECUTED')),
-  psp_operation_id text,
+  psp_operation_id text,                                 -- id операции у PSP (TransactionId), сохраняется сразу после первого ответа
+  receipt_url      text,                                 -- ссылка на чек 54-ФЗ по этой операции, когда провайдер её сообщил
   decline_code     text,
   initiated_by     text     NOT NULL CHECK (initiated_by IN ('billing-api','billing-settlement-worker','billing-reconciliation-worker')),
   send_attempts    smallint NOT NULL DEFAULT 0,
@@ -1166,8 +1209,8 @@ CREATE TABLE psp_webhook_inbox (
   provider          text NOT NULL,
   provider_event_id text NOT NULL,
   event_type        text NOT NULL,
-  payload           jsonb NOT NULL,
-  signature_kid     text NOT NULL,
+  payload           jsonb NOT NULL,                      -- поля уведомления, разобранные из тела провайдера
+  signature_kid     text,                                -- секрет, которым сошёлся HMAC (CloudPayments); NULL у провайдера без подписи (ЮKassa: IP + перечитывание объекта)
   status            text NOT NULL DEFAULT 'RECEIVED' CHECK (status IN ('RECEIVED','PROCESSED','IGNORED','FAILED')),
   attempts          smallint NOT NULL DEFAULT 0,
   next_attempt_at   timestamptz NOT NULL DEFAULT now(),
@@ -1372,36 +1415,77 @@ CREATE INDEX ix_disc_open ON recon_discrepancy (created_at) WHERE status = 'OPEN
 
 ## 5. Масштабирование и отказы
 
+Billing деградирует контролируемо: при отказе любой одной зависимости завершение поездок и учёт денег продолжаются, а отложенные операции доводит сверка — без потерь и без повторных списаний ([§5.3](#53-сводка-деградаций)). Остаточные компромиссы собраны в [§5.4](#54-принятые-компромиссы).
+
 ### 5.1. Ограничения PSP: bulkhead, rate limit, circuit breaker
 
-PSP — общий внешний ресурс с лимитом запросов (условно 300 запросов/с на merchant-аккаунт) и непредсказуемой задержкой. Квота делится между контейнерами, а внутри — между pod (доля / число реплик, обновляется при масштабировании):
+PSP — общий внешний ресурс с непредсказуемой задержкой. Ограничение у CloudPayments задаётся не числом запросов в секунду, а **числом одновременных запросов на терминал**: до 30 на боевом (5 на тестовом), сверх лимита HTTP 429 до завершения хотя бы одного запроса; повышение — через персонального менеджера. Поэтому лимит `L` одновременных вызовов терминала делится между контейнерами, а внутри — между pod: доля × `L` / число реплик, пересчитывается при масштабировании. Новые pod лимит не увеличивают, поэтому HPA Billing API идёт по CPU, а заполнение лимита — алерт.
 
-| Пул | Контейнер | Доля квоты | Тайм-аут | Bulkhead | Circuit breaker |
+| Пул | Контейнер | Доля `L` | При `L` = 150 (цель договора) | Тайм-аут | Circuit breaker |
 | --- | --- | --- | --- | --- | --- |
-| `api` | Billing API (авторизация, void, привязка, погашение долга) | 50 % — синхронный путь старта имеет приоритет | 3 с (void — 2 с) | 64 одновременных вызова на pod | Окно 50 вызовов / 10 с; открывается при ≥ 50 % ошибок или ≥ 80 % вызовов дольше 2,5 с; open 30 с; half-open — 5 пробных |
-| `workers` | Settlement Worker (capture, charge, refund) | 35 % | 5 с | 32 на pod | то же, независимый экземпляр |
-| `recon` | Reconciliation Worker (статусы, void, реестры) | 15 %, может занимать свободную долю ночью | 5 с | 8 на pod | то же |
+| `api` | Billing API (авторизация, void, привязка, погашение долга) | 60 % — синхронный путь старта имеет приоритет | 90 на кластер, 30 на pod при 3 pod | 3 с (void — 2 с) | Окно 50 вызовов / 10 с; открывается при ≥ 50 % ошибок или ≥ 80 % вызовов дольше 2,5 с; open 30 с; half-open — 5 пробных |
+| `workers` | Settlement Worker (capture, charge, refund) | 30 % | 45 | 5 с | то же, независимый экземпляр |
+| `recon` | Reconciliation Worker (статусы, void, реестры) | 10 %, может занимать свободную долю ночью | 15 | 5 с | то же |
 
-Оценка (условно): пиковый час ≈ 100 тыс. стартов/ч ≈ 28 авторизаций/с, всплески ×3 ≈ 90/с; при задержке ~1 с это ≈ 90 одновременных вызовов — помещается в 3 pod × 64. Ответ PSP 429 соблюдает `Retry-After` и учитывается rate limiter, а не circuit breaker. Повторы к PSP — только с тем же ключом идемпотентности, с backoff и jitter, и только для исходов «точно не исполнено»; неизвестный исход уходит в сверку.
+Оценка (условно): пиковый час ≈ 100 тыс. стартов/ч ≈ 28 авторизаций/с, всплески ×3 ≈ 90/с. При задержке ~1 с это ≈ 90 одновременных вызовов только на старты, плюс capture и charge на завершениях. Отсюда цель договора — `L` ≥ 150. Стандартный лимит 30 дал бы пулу `api` 18 одновременных вызовов, меньше среднего пикового часа. Без письменного повышения CloudPayments не может быть основным провайдером, и основным становится ЮKassa ([ADR-004](../adr/ADR-004-external-providers.md)).
+
+После нашего тайм-аута (3–5 с) запрос у PSP может выполняться ещё до 5 мин и занимать слот. Поэтому локальный лимит адаптивный: при 429 он уменьшается (AIMD) и восстанавливается постепенно. 429 означает «запрос не принят»: операция `NOT_EXECUTED`, повтор безопасен; ответ учитывается лимитером, а не circuit breaker. Повторы к PSP — только с той же ссылкой операции, с backoff и jitter, и только для исходов «точно не исполнено»; неизвестный исход уходит в сверку.
+
+#### 5.1.1. Провайдер CloudPayments: возможности и ограничения
+
+Факты проверены по документации провайдера 2026-12-12, выбор и сравнение — в [ADR-004](../adr/ADR-004-external-providers.md).
+
+| Возможность / ограничение | Значение у CloudPayments | Как учтено в сервисе |
+| --- | --- | --- |
+| Двухстадийная оплата | `tokens/auth` (hold по токену), `payments/confirm` на всю сумму или её часть; void | Путь авторизации (§2.1), CapturePlanner (§2.2, шаг 3) |
+| Срок hold | До 7 суток в зависимости от типа карты, затем автоотмена | `hold_expires_at` — из срока для типа карты по договору; ветка «hold истёк → `CHARGE T`» (§2.2); `next_check_at` осиротевшего hold (2 ч) много меньше срока |
+| Автоподтверждение двухстадийных платежей через N дней | Опция настройки терминала | Выключено: списывает только Settlement Worker (§2.3) |
+| Capture больше суммы hold | Не описан | `CAPTURE H` + `CHARGE (T − H)` по токену (§2.2, шаг 5) |
+| Платёж по токену | `tokens/charge`; обязательны `Amount`, `AccountId`, `TrInitiatorCode`, `Token` | Доплата, повторы долга, штрафы; `AccountId = userId`, merchant-initiated списания помечаются в `TrInitiatorCode` |
+| Привязка карты | Токен выдаётся после первой оплаты или авторизации | Авторизация на 1 ₽ с последующей отменой (§3.2.4); шаг отмены подтвердить на тестовом терминале |
+| Токен привязан к терминалу | Работает только на терминале (`publicId`), где получен | `payment_method.psp_terminal_id`; один терминал на все операции; перенос — через поддержку провайдера |
+| Идемпотентность | Заголовок `X-Request-ID`, результат хранится 1 ч | Ключ не служит основой сверки (окно сверки 48 ч); `X-Request-ID = {ссылка}:{попытка}`; дубли исключает поиск по `InvoiceId` перед повторной отправкой (§2.2) |
+| Поиск операции | `v2/payments/find` по `InvoiceId`; при нескольких платежах с одним `InvoiceId` возвращается только последний | `InvoiceId` уникален для каждой создающей операции (`{tripId}:authorize`, `{tripId}:charge:{seq}`, `{tripId}:refund:{seq}`) — это PK `payment_operation`; исход `CAPTURE`/`VOID` — по статусу транзакции авторизации (§2.3) |
+| Время ответа API | Тайм-аут ответа до 5 мин | Наш тайм-аут 3–5 с → `UNKNOWN`/`PENDING_RECONCILIATION`; «не найдено» считается неисполнением только после 10 мин; HoldJanitor снимает поздние hold |
+| Лимит одновременных запросов | 30 на боевом терминале, 5 на тестовом; сверх лимита HTTP 429 | Деление лимита по пулам и адаптивный лимитер (§5.1); повышение до ≥ 150 — условие договора |
+| Webhook | HMAC-SHA256 (base64) в `X-Content-HMAC`/`Content-HMAC`; 100 повторов (1, 2, 5, 10, 30 мин); тайм-аут ответа 30 с; ответ `{"code":0}` | Верификатор CloudPayments и формат ответа (§3.2.15) |
+| IP отправителя webhook | 194.31.9.248, 185.228.248.125, 185.228.248.123, 185.98.81.0/28, 87.251.91.160/27, 46.46.175.96/27, 46.46.168.160/27, 162.55.174.97/32, 91.216.178.243/32 | IP allowlist маршрута `/webhooks/v1/psp/cloudpayments` на Gateway |
+| Чеки 54-ФЗ | Для двухстадийного платежа чек формируется при подтверждении; данные чека — в `JsonData` методов `confirm`, оплаты по токену и возврата | Строки чека из `price_lines` передаются при capture; доплата и возврат — отдельные чеки; ссылка в `payment_operation.receipt_url` (§3.2.9) |
+| СБП | Hold по СБП не описан | `AUTHORIZE` только по карте; СБП — возможное расширение погашения долга (§3.2.14) |
+| Не подтверждено публично | Тариф, SLA, точный срок hold по типам карт, hold и `CHARGE` по токену без 3-D Secure, формат и канал суточного реестра | Условия договора и RFP; до их получения — допущения (`AUTHENTICATION_REQUIRED` при старте — обычный отказ `DECLINED`) |
+
+**Запасной провайдер ЮKassa** работает через тот же ACL, но с другими правилами. `Idempotence-Key` (до 64 символов) хранится 24 ч, поэтому повтор ключа допустим не позже 23 ч. Поиска по ключу или номеру заказа нет, и сверка после этого срока идёт через `GET /v3/payments` по времени и статусу. Webhook не подписан. `hold_expires_at` берётся из `expires_at`. Для СБП hold нет. Автоплатежи в боевом магазине включает менеджер, без этого API отвечает 403. Числовые лимиты API не опубликованы, есть только 429. Если ЮKassa не успевает ответить за 30 с, она отдаёт HTTP 500 и пытается отменить операцию; для нас это `UNKNOWN`.
 
 ### 5.2. По контейнерам
 
 | Контейнер | Что масштабируется | Ограничения | Поведение при отказе зависимостей |
 | --- | --- | --- | --- |
-| **Billing API** | Горизонтально, stateless; HPA по CPU и заполнению bulkhead `api` | Квота PSP; пул соединений к БД; webhook ограничен скоростью вставки в inbox (тысячи/с — с запасом) | PSP недоступен → circuit breaker: авторизация отвечает 503 `DEPENDENCY_UNAVAILABLE` без вызова PSP — **новые старты недоступны**, текущие поездки и их завершение не затронуты ([lab-01 §6](../lab-01.md#6-нагрузка-масштабирование-и-доступность)); webhook принимаются (нужна только БД). PSP медленный → тайм-аут 3 с, `PENDING_RECONCILIATION`. Photo API недоступен → обжалования 503, остальное работает. Geofence API недоступен → обжалования принимаются, свидетельство подгружается позже; ручной штраф по `violationEvidenceId` — 503. Kafka/CDC недоступны → API не затронут (outbox копится в WAL). Billing DB недоступна → 503 на всё, webhook отдают 503 и будут повторены PSP |
-| **Billing Settlement Worker** | Приём `TripEnded` и `UserAccessChanged` — до 24 consumer на каждый топик (по 24 партиции у `trip.lifecycle.v1` и `user.access.v1`, отдельные listener'ы в одной consumer group), но он дешёвый; исполнители заданий масштабируются независимо от партиций благодаря `billing_job` + `SKIP LOCKED` | Потолок — доля квоты PSP (`workers`) и ёмкость Pricing; блокировка строки `trip_settlement` сериализует операции одной поездки (это намеренно) | Pricing недоступен → задания откладываются (5 с → 5 мин), поездка уже `ENDED`, платёж создаётся после восстановления; возраст > 15 мин — алерт; аудит подписи snapshot идёт по ключам из кеша JWKS. PSP недоступен → платёж остаётся `PENDING`, долга нет; > 24 ч — алерт. Kafka недоступна → расчёты отложены, ничего не теряется (offset не закоммичен). Billing DB failover → незавершённые операции `REQUESTED` подберёт сверка |
-| **Billing Reconciliation Worker** | Очереди (inbox, неизвестные исходы, hold) — все реплики; суточные задачи — один лидер | Самая малая доля квоты PSP; реестр PSP доступен по расписанию провайдера | PSP недоступен → backlog неизвестных исходов растёт, авторизации в `PENDING_RECONCILIATION` ждут (Trip не отправляет UNLOCK), алерт по возрасту; нет реестра → повтор загрузки каждые 30 мин, сверка за день откладывается, алерт `FINANCE` через 24 ч. Trip API недоступен → проверка осиротевших hold откладывается (hold не снимается без факта о поездке), алерт, если очередь кандидатов старше 6 ч. Billing Archive недоступен → архивация откладывается (горячие данные остаются в БД дольше), алерт |
+| **Billing API** | Горизонтально, stateless; HPA по CPU (заполнение лимита `api` — алерт) | Доля лимита одновременных вызовов PSP (§5.1); пул соединений к БД; webhook ограничен скоростью вставки в inbox (тысячи/с — с запасом) | PSP недоступен → **текущие поездки и их завершение не затронуты**, webhook принимаются (нужна только БД); circuit breaker сразу отвечает на авторизацию 503 `DEPENDENCY_UNAVAILABLE` без вызова PSP, поэтому новые старты ждут восстановления провайдера, не занимая потоки ([lab-01 §6](../lab-01.md#6-нагрузка-масштабирование-и-доступность)). PSP медленный → тайм-аут 3 с, `PENDING_RECONCILIATION`. Photo API недоступен → обжалования 503, остальное работает. Geofence API недоступен → обжалования принимаются, свидетельство подгружается позже; ручной штраф по `violationEvidenceId` — 503. Kafka/CDC недоступны → API не затронут (outbox копится в WAL). Billing DB недоступна → 503 на всё, webhook отдают 503 и будут повторены PSP |
+| **Billing Settlement Worker** | Приём `TripEnded` и `UserAccessChanged` — до 24 consumer на каждый топик (по 24 партиции у `trip.lifecycle.v1` и `user.access.v1`, отдельные listener'ы в одной consumer group), но он дешёвый; исполнители заданий масштабируются независимо от партиций благодаря `billing_job` + `SKIP LOCKED` | Потолок — доля лимита одновременных вызовов PSP (`workers`) и ёмкость Pricing; блокировка строки `trip_settlement` сериализует операции одной поездки (это намеренно) | Pricing недоступен → задания откладываются (5 с → 5 мин), поездка уже `ENDED`, платёж создаётся после восстановления; возраст > 15 мин — алерт; аудит подписи snapshot идёт по ключам из кеша JWKS. PSP недоступен → платёж остаётся `PENDING`, долга нет; > 24 ч — алерт. Kafka недоступна → расчёты отложены, ничего не теряется (offset не закоммичен). Billing DB failover → незавершённые операции `REQUESTED` подберёт сверка |
+| **Billing Reconciliation Worker** | Очереди (inbox, неизвестные исходы, hold) — все реплики; суточные задачи — один лидер | Самая малая доля лимита PSP; реестр PSP доступен по расписанию провайдера | PSP недоступен → backlog неизвестных исходов растёт, авторизации в `PENDING_RECONCILIATION` ждут (Trip не отправляет UNLOCK), алерт по возрасту; нет реестра → повтор загрузки каждые 30 мин, сверка за день откладывается, алерт `FINANCE` через 24 ч. Trip API недоступен → проверка осиротевших hold откладывается (hold не снимается без факта о поездке), алерт, если очередь кандидатов старше 6 ч. Billing Archive недоступен → архивация откладывается (горячие данные остаются в БД дольше), алерт |
 | **Billing DB** | Вертикально; read replica для чтений; далее — шардирование (§4.7) | Один primary на запись; рост WAL при остановленном CDC | Потеря primary → failover на синхронную реплику без потери данных; потеря AZ → то же; потеря read replica → чтения истории переключаются на primary с ограничением скорости |
 
 ### 5.3. Сводка деградаций
+
+Ни один отказ не останавливает завершение поездок и не приводит к потере или задвоению денежной операции: недоступное откладывается и выполняется после восстановления зависимости.
 
 | Отказ | Что продолжает работать | Что недоступно / отложено |
 | --- | --- | --- |
 | PSP полностью | Завершение поездок, приём `TripEnded`, начисление долга по факту, чтение платежей и штрафов, обжалования, приём webhook | Новые авторизации (старты), списания, погашение долга, привязка карт |
 | PSP теряет ответы (тайм-ауты) | Всё; исходы устанавливаются сверкой | Старт ждёт исхода `PENDING_RECONCILIATION` |
+| PSP отвечает 429 (исчерпан лимит одновременных запросов терминала) | Всё, кроме части вызовов PSP; запросы гарантированно не исполнены | Часть стартов получает 503 с `Retry-After`, списания и сверка откладываются; лимитер снижает параллелизм (§5.1) |
 | Pricing | Авторизация, API, webhook | Окончательный расчёт и списание (отложены) |
 | Photo Service | Всё, кроме подачи обжалования с фото | Обжалования (503, повтор клиентом) |
 | Geofence API | Всё, включая автоштрафы (факты нарушения приходят в `TripEnded`) и подачу обжалований | Подгрузка свидетельства при рассмотрении обжалования; ручной штраф по `violationEvidenceId` (503; по `reviewId` — работает) |
 | Trip API | Всё; hold не снимается вслепую | Проверка осиротевших hold (откладывается, `next_check_at + 5 мин`) |
 | Kafka / Outbox CDC | API, авторизация, webhook, работа workers по уже принятым заданиям | Приём новых `TripEnded` и `UserAccessChanged` (удаление токенов при удалении аккаунта откладывается); доставка `PaymentStatusChanged`/`FineIssued` потребителям (с задержкой, без потерь) |
 | Gateway | Внутренние авторизации от Trip (идут мимо Gateway по mTLS), workers | Публичные/admin API; webhook (PSP повторяет, исходы добирает сверка) |
+
+### 5.4. Принятые компромиссы
+
+| Компромисс | Почему принят | Мера |
+| --- | --- | --- |
+| Новый старт требует ответа PSP на авторизацию | Hold до разблокировки защищает от неоплаченных поездок; завершения и текущие поездки от PSP не зависят | Circuit breaker отвечает сразу, без ожидания тайм-аута; запасной провайдер ЮKassa подключён через тот же ACL ([ADR-004](../adr/ADR-004-external-providers.md)) |
+| Неизвестный исход PSP задерживает старт до сверки | Корректность денег важнее секунд задержки: повторный hold без проверки мог бы задвоить списание | Исход `PENDING_RECONCILIATION` устанавливается запросом статуса; Trip ждёт не дольше 2 мин и затем отменяет старт с освобождением lease |
+| Пропускная способность ограничена лимитом одновременных запросов терминала, а не числом pod | Лимит задаёт провайдер | Деление лимита по пулам и адаптивный лимитер (§5.1); `L` ≥ 150 — условие договора, без него основным становится ЮKassa |
+| Один primary Billing DB на запись | ACID-транзакция «операция + проводка + outbox» проще и надёжнее распределённой | Синхронная реплика в другой AZ (failover без потери данных); шардирование по `userId` подготовлено и включается по триггеру (§4.7) |

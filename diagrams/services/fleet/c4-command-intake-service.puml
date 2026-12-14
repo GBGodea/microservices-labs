@@ -1,0 +1,122 @@
+@startuml c4-command-intake-service
+!pragma layout smetana
+title C4 — уровень 4: код компонента Command Intake Service
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "Command Intake Service · Fleet API · проект Kotlin" {
+  class CommandIntakeService <<@Transactional>> {
+    +accept(leaseId: UUID, cmd: AcceptCommandRequest, idempotencyKey: String): IntakeResult
+    -replayOrNull(cmd: AcceptCommandRequest, requestHash: ByteArray): IntakeResult?
+  }
+
+  class AcceptCommandRequest <<data class>> {
+    commandId: UUID
+    type: CommandType
+    tripId: UUID
+    fencingToken: Long
+    expiresAt: Instant
+  }
+
+  class CommandRequestValidator {
+    +validate(leaseId: UUID, cmd: AcceptCommandRequest, idempotencyKey: String, now: Instant): Unit
+  }
+
+  class CommandRejectionClassifier {
+    +classify(leaseId: UUID, cmd: AcceptCommandRequest, now: Instant): Rejected
+  }
+
+  interface IntakeResult <<sealed interface>>
+
+  class Accepted <<data class>> {
+    commandId: UUID
+    status: CommandStatus
+    leaseId: UUID
+    scooterId: UUID
+    acceptedAt: Instant
+  }
+
+  class Rejected <<data class>> {
+    httpStatus: Int
+    code: String
+  }
+
+  note right of CommandRequestValidator
+    commandId — UUIDv7, время в нём ±5 мин,
+    последний байт = последнему байту leaseId;
+    Idempotency-Key = commandId;
+    now + 5 с < expiresAt ≤ now + 120 с.
+  end note
+
+  note right of CommandRejectionClassifier
+    Повторное чтение: сначала scooter_active_lease,
+    затем scooter_lease. Порядок кодов:
+    LEASE_NOT_FOUND, LEASE_OWNER_MISMATCH,
+    LEASE_FENCED, LEASE_EXPIRED, LEASE_PHASE_CONFLICT.
+  end note
+
+  note bottom of CommandIntakeService
+    Повтор: device_command с тем же request_hash -> 202 с текущим статусом,
+    с другим -> 422 IDEMPOTENCY_KEY_REUSED; побочных эффектов нет.
+    Одна транзакция accept(): UPDATE lease держит блокировку строки lease
+    (fencing_token = scooter.lease_epoch) до COMMIT; затем device_command ACCEPTED,
+    device_command_queue PENDING_SEND, при activatedNow — scooter IN_USE и outbox
+    ScooterAvailabilityChanged, фаза в scooter_lease, pg_notify('fleet_command_ready').
+    Нарушение ux_queue_one_lock_cmd откатывает всё: 409 COMMAND_IN_PROGRESS.
+  end note
+}
+
+package "Repositories · Fleet API" {
+  interface LeaseCommandRepository {
+    +advanceForCommand(leaseId: UUID, cmd: AcceptCommandRequest): LeaseAdvance?
+    +mirrorPhase(leaseId: UUID, phase: LeasePhase): Unit
+  }
+
+  class LeaseAdvance <<data class>> {
+    scooterId: UUID
+    phase: LeasePhase
+    version: Long
+    activatedNow: Boolean
+  }
+
+  interface DeviceCommandRepository {
+    +findById(commandId: UUID): DeviceCommand?
+    +insertAccepted(cmd: AcceptCommandRequest, leaseId: UUID, scooterId: UUID, requestHash: ByteArray): Unit
+    +enqueuePendingSend(cmd: AcceptCommandRequest, scooterId: UUID): Unit
+    +notifyReady(scooterId: UUID): Unit
+  }
+}
+
+package "Availability Policy · Fleet API" {
+  class AvailabilityPolicy <<общий модуль>> {
+    +evaluate(state: ScooterState): Availability
+  }
+}
+
+package "Outbox Writer · Fleet API" {
+  interface OutboxWriter {
+    +append(event: ScooterAvailabilityChanged): Unit
+  }
+}
+
+CommandIntakeService ..> AcceptCommandRequest : получает тело POST commands
+CommandIntakeService --> CommandRequestValidator : 400 VALIDATION_FAILED до транзакции
+CommandIntakeService --> DeviceCommandRepository : повтор по commandId, команда и очередь
+CommandIntakeService --> LeaseCommandRepository : условный UPDATE lease (§4.4.2)
+LeaseCommandRepository ..> LeaseAdvance : RETURNING
+CommandIntakeService --> CommandRejectionClassifier : UPDATE не затронул строку
+CommandIntakeService ..> IntakeResult : возвращает
+IntakeResult <|.. Accepted
+IntakeResult <|.. Rejected
+CommandRejectionClassifier ..> Rejected : 404 / 409 по порядку проверок
+CommandIntakeService --> AvailabilityPolicy : activatedNow: PREPARING -> ACTIVE, IN_USE
+CommandIntakeService --> OutboxWriter : ScooterAvailabilityChanged при activatedNow
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Repositories, Availability Policy и Outbox Writer — соседние компоненты
+  Fleet API, показаны только используемые типы.
+endlegend
+@enduml

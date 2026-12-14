@@ -1,0 +1,150 @@
+@startuml c4-validation-pipeline
+title C4 — уровень 4: код компонента Validation Pipeline
+skinparam classAttributeIconSize 0
+hide empty members
+top to bottom direction
+
+package "Validation Pipeline · Photo Processing Worker · проект Kotlin" {
+  class ValidationPipeline {
+    pipelineVersion: String
+    steps: List<ValidationStep>
+    +process(job: ClaimedJob): Unit
+    -crashLoop(job: ClaimedJob): Boolean
+    -decide(photo: PhotoUnderCheck): PipelineVerdict
+  }
+
+  class ClaimedJob <<data class>> {
+    jobId: UUID
+    photoId: UUID
+    jobType = PROCESS
+    workerId: String
+    attempt: Int
+    maxAttempts: Int
+    lastError: String?
+    correlationId: String
+  }
+
+  class PhotoUnderCheck {
+    photoId: UUID
+    ownerUserId: UUID
+    purpose: PhotoPurpose
+    subjectId: UUID
+    contentType: String
+    sizeBytes: Int
+    sha256: ByteArray
+    originalKey: String
+    originalVersionId: String
+    version: Int
+    createdAt: Instant
+    image: DecodedImage?
+    capturedAt: Instant?
+    previewKey: String?
+    thumbnailKey: String?
+    phash: Long?
+    quality: QualityMetrics?
+    flags: MutableSet<PhotoFlag>
+  }
+
+  interface ValidationStep {
+    +apply(photo: PhotoUnderCheck): Rejected?
+  }
+
+  interface PipelineVerdict <<sealed interface>>
+
+  class Validated <<data class>> {
+    flags: Set<PhotoFlag>
+    widthPx: Int
+    heightPx: Int
+    capturedAt: Instant?
+    previewKey: String
+    thumbnailKey: String
+    phash: Long
+    quality: QualityMetrics
+  }
+
+  class Rejected <<data class>> {
+    reason: RejectReason
+    duplicateOfPhotoId: UUID?
+  }
+
+  enum PhotoFlag {
+    SUSPECTED_REUSE
+    LOW_QUALITY
+    NO_SCOOTER_DETECTED
+    EXIF_TIME_MISMATCH
+  }
+
+  enum RejectReason {
+    SIZE_MISMATCH
+    CHECKSUM_MISMATCH
+    UNSUPPORTED_FORMAT
+    CORRUPTED
+    TOO_SMALL
+    DUPLICATE
+  }
+}
+
+package "Photo Repositories · Photo Processing Worker" {
+  interface PhotoRepository {
+    +startProcessing(photoId: UUID): PhotoUnderCheck?
+    +dropJob(job: ClaimedJob): Unit
+  }
+}
+
+package "Object Storage Client · Photo Processing Worker" {
+  class ObjectStorageClient {
+    +getOriginal(key: String, versionId: String, limitBytes: Int): ByteArray
+  }
+}
+
+package "Status & Outbox Writer · Photo Processing Worker" {
+  class StatusOutboxWriter <<@Transactional>> {
+    +commit(job: ClaimedJob, photo: PhotoUnderCheck, verdict: PipelineVerdict): Unit
+  }
+}
+
+ValidationPipeline ..> ClaimedJob : задание PROCESS от Job Dispatcher
+ValidationPipeline --> PhotoRepository : 0. UPLOADED/PROCESSING → PROCESSING
+ValidationPipeline --> ObjectStorageClient : 1. оригинал по versionId, ≤ 10 МБ
+ValidationPipeline --> ValidationStep : 2–6. шаги по порядку
+ValidationStep ..> PhotoUnderCheck : дополняет результаты и флаги
+ValidationPipeline ..> PipelineVerdict : итог
+PipelineVerdict <|.. Validated
+PipelineVerdict <|.. Rejected
+Validated --> PhotoFlag
+Rejected --> RejectReason
+ValidationPipeline --> StatusOutboxWriter : 7. итог одной транзакцией
+
+note left of ValidationStep
+  Реализации — соседние компоненты, порядок фиксирован:
+  Integrity Checker & Decoder → Preview Generator →
+  Duplicate Detector → Quality Analyzer → Scooter Detector (опц.).
+  Rejected — конвейер останавливается; null — дальше.
+  Флаг ≠ отказ: флаги только для ручного разбора.
+end note
+
+note bottom of ValidationPipeline
+  Шаги 1–6 идут вне транзакции БД. Повтор безопасен:
+  ключи превью детерминированы, оригинал читается по original_version_id.
+  Временная ошибка → исключение, Job Dispatcher ставит RETRY
+  с backoff 5 с … 10 мин, после 8 попыток FAILED.
+  Попытка считается при захвате: три падения pod без last_error
+  дают REJECTED / CORRUPTED без повторного декодирования.
+end note
+
+note bottom of StatusOutboxWriter
+  Одна транзакция: INSERT photo_phash ON CONFLICT (sha256) DO NOTHING
+  (0 строк → REJECTED / DUPLICATE); UPDATE photo
+  WHERE status = 'PROCESSING' AND version = $v;
+  outbox_event PhotoValidated | PhotoRejected в photo.status.v1;
+  DELETE задания по job_id, locked_by и attempts (fencing).
+  0 строк в UPDATE или DELETE → откат, второй итог не публикуется.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Photo Repositories, Object Storage Client и Status & Outbox Writer —
+  соседние компоненты Photo Processing Worker, показаны только используемые типы.
+endlegend
+@enduml

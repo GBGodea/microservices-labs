@@ -5,7 +5,7 @@
 
 | Артефакт | Файл |
 | --- | --- |
-| Анализ области, bounded contexts, взаимодействия, нагрузка и риски | [Отчёт](docs/lab-01.md) |
+| Анализ области, bounded contexts, взаимодействия, нагрузка, сильные стороны и остаточные компромиссы | [Отчёт](docs/lab-01.md) · [сильные стороны](docs/lab-01.md#8-сильные-стороны-решения) |
 | Каталог девяти микросервисов (сводка) | [service-catalog.md](docs/service-catalog.md) |
 | Компоненты, API, данные и масштабирование девяти сервисов | [docs/services/](docs/services/) |
 | HTTP-контракт Trip Service, 13 операций | [OpenAPI 3.1](docs/openapi/trip.yaml) · [описание и сценарии](docs/services/trip-service.md#3-api) |
@@ -15,11 +15,12 @@
 | ADR-001: декомпозиция, альтернативы и последствия | [ADR-001](docs/adr/ADR-001-decomposition.md) |
 | ADR-002: выбор хранилищ | [ADR-002](docs/adr/ADR-002-storage.md) |
 | ADR-003: фотофиксация и хранение фото | [ADR-003](docs/adr/ADR-003-photo-evidence.md) |
+| ADR-004: внешние провайдеры (CloudPayments, МТС Exolve + SMS.ru, Yandex Object Storage), их ограничения и адаптеры | [ADR-004](docs/adr/ADR-004-external-providers.md) |
 | Context Map | [SVG](diagrams/rendered/context-map.svg) · [исходник](diagrams/context-map.puml) |
 | C1. Контекст платформы | [SVG](diagrams/rendered/c4-context.svg) · [PlantUML](diagrams/c4-context.puml) |
 | C2. Контейнеры всей платформы | [SVG](diagrams/rendered/c4-containers.svg) · [PlantUML](diagrams/c4-containers.puml) |
 | C3. Компоненты 18 контейнеров | [Указатель диаграмм](docs/lab-01.md#41-архитектура-c4) · [Trip API](diagrams/rendered/services/trip/c3-trip-api.svg) · [Trip Saga Worker](diagrams/rendered/services/trip/c3-trip-saga-worker.svg) |
-| C4. Устройство компонента Saga Step Executor | [SVG](diagrams/rendered/services/trip/c4-saga-step-executor.svg) · [PlantUML](diagrams/services/trip/c4-saga-step-executor.puml) |
+| C4. Код ключевого компонента каждого из 18 контейнеров | [Указатель 18 диаграмм](docs/lab-01.md#c4-код-ключевых-компонентов-18-контейнеров) |
 | Контейнеры и связи по сервисам · фрагменты общей C2 | [Указатель](docs/lab-01.md#диаграммы-по-сервисам) |
 | Производители, топики и потребители Kafka | [SVG](diagrams/rendered/c4-events.svg) · [PlantUML](diagrams/c4-events.puml) |
 | Хранилища и Outbox CDC | [SVG](diagrams/rendered/c4-data.svg) · [PlantUML](diagrams/c4-data.puml) |
@@ -34,5 +35,11 @@
 - Телеметрия отделена от управления парком.
 - Фотофиксация парковки, повреждений и фото к обжалованию штрафов выделена в Photo Service: файлы загружаются напрямую в объектное хранилище, метаданные хранятся в PostgreSQL.
 - Каждый сервис владеет своими данными. Поиск строит проекцию по событиям.
+
+Сильные стороны решения ([§8 отчёта](docs/lab-01.md#8-сильные-стороны-решения)):
+
+- Ключевые инварианты держит структура данных, а не договорённости: одна незавершённая поездка на пользователя, один владелец самоката по fencing token, каждый денежный эффект не более одного раза на бизнес-ключ, воспроизводимая цена по неизменяемому snapshot.
+- Отказы локализованы: запрос завершения поездки принимается без платежей, фото и поиска, а внешние провайдеры (CloudPayments, МТС Exolve + SMS.ru, Yandex Object Storage, [ADR-004](docs/adr/ADR-004-external-providers.md)) скрыты адаптерами.
+- Поиск, телеметрия, фото и денежные операции масштабируются независимо; собственные хранилища с данными граждан РФ размещены в РФ, шардирование подготовлено заранее.
 
 «5 млн» трактуется как число зарегистрированных пользователей; 5 000 RPS — суммарный пик внешнего клиентского API. Это допущения варианта, они и остальные оценки объёмов описаны в [§1 отчёта](docs/lab-01.md#1-исходные-требования-и-допущения).

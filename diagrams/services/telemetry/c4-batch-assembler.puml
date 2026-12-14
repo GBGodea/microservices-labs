@@ -1,0 +1,115 @@
+@startuml c4-batch-assembler
+title C4 — уровень 4: код компонента BatchAssembler
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "BatchAssembler · Telemetry Ingestor · проект Kotlin" {
+  class BatchAssembler {
+    -channel: Channel<MeasurementBatch>  // ёмкость 4
+    +suspend submit(measurement: Measurement, packetId: Int): Unit
+    -seal(): MeasurementBatch  // 500 сообщений или 50 мс
+    -suspend process(batch: MeasurementBatch): Unit
+  }
+
+  class MeasurementBatch <<data class>> {
+    batchSeq: Long
+    items: List<Measurement>
+    packetIds: List<Int>
+    openedAt: Instant
+  }
+
+  class Measurement <<data class>> {
+    measurementId: UUID  // UUIDv5 от scooterId, bootId, seq
+    scooterId: UUID
+    bootId: Long
+    seq: Long
+    aggregateVersion: Long  // bootId × 2^32 + seq
+    measuredAt: Instant
+    receivedAt: Instant
+    qualityFlags: Set<QualityFlag>
+  }
+
+  class PublishSelector {
+    +select(mode: IngestorMode, signed: List<SignedMeasurement>, inserted: Set<UUID>?): List<SignedMeasurement>
+  }
+}
+
+package "Соседние компоненты · Telemetry Ingestor" {
+  interface MeasurementSigner {
+    +sign(items: List<Measurement>): List<SignedMeasurement>
+  }
+
+  class SignedMeasurement <<data class>> {
+    measurement: Measurement
+    kid: String
+    signature: ByteArray  // Ed25519, 64 байта
+  }
+
+  interface MeasurementRepository {
+    +insertBatch(items: List<SignedMeasurement>): PersistResult
+    +findStillLatest(duplicates: List<Measurement>): List<SignedMeasurement>
+  }
+
+  class PersistResult <<data class>> {
+    inserted: Set<UUID>  // из RETURNING
+    duplicates: List<Measurement>
+  }
+
+  interface LocationEventPublisher {
+    +suspend publishAndAwait(events: List<SignedMeasurement>): Unit
+  }
+
+  interface AckCoordinator {
+    +complete(batchSeq: Long, packetIds: List<Int>): Unit
+  }
+
+  enum IngestorMode {
+    NORMAL
+    DB_ONLY
+    KAFKA_ONLY
+    STALLED
+  }
+
+  interface DegradationController {
+    +currentMode(): IngestorMode
+  }
+}
+
+BatchAssembler ..> MeasurementBatch : собирает и кладёт в канал
+MeasurementBatch o-- Measurement
+BatchAssembler --> DegradationController : режим на каждый пакет
+BatchAssembler --> MeasurementSigner : подпись пакета
+MeasurementSigner ..> SignedMeasurement : возвращает
+BatchAssembler --> MeasurementRepository : одна транзакция на пакет
+MeasurementRepository ..> PersistResult : возвращает
+BatchAssembler --> PublishSelector : что публиковать
+PublishSelector ..> IngestorMode
+BatchAssembler --> LocationEventPublisher : LocationObserved, ждёт acks=all
+BatchAssembler --> AckCoordinator : пакет завершён
+DegradationController ..> IngestorMode
+
+note left of BatchAssembler
+  NORMAL: sign → insertBatch (COMMIT) → publishAndAwait → complete.
+  Публикуются inserted без флага LATE и дубли, найденные БД, через
+  findStillLatest: сохранённые receivedAt и подпись, событие то же.
+  DB_ONLY: без публикации. KAFKA_ONLY: без БД, публикуются все валидные,
+  включая LATE. STALLED: пакеты не забираются, канал полон, submit
+  ждёт, EMQX упирается в Receive Maximum.
+  complete шлёт PUBACK по порядку: когда завершены пакет и все предыдущие.
+end note
+
+note right of MeasurementRepository
+  insertBatch — одна транзакция (тайм-аут 2 с):
+  INSERT ... unnest ON CONFLICT DO NOTHING RETURNING
+  в telemetry_measurement и upsert scooter_last_location
+  только если aggregate_version выросла
+  или measured_at новее сохранённого на 10 мин.
+end note
+
+legend bottom
+  UML: прямоугольник — класс, интерфейс или enum; стрелка — использование;
+  ромб — агрегация. Пакет «Соседние компоненты» — компоненты C3
+  Telemetry Ingestor, показаны только используемые типы и методы.
+endlegend
+@enduml

@@ -21,6 +21,16 @@
 
 Копии этих фактов Trip хранит только для отображения и аудита.
 
+## Сильные стороны сервиса
+
+| Сильная сторона | Чем обеспечена |
+|---|---|
+| Завершение поездки принимается при недоступности любого соседа | Команда — одна локальная транзакция в Trip DB с ответом `202`; Fleet, Geofence, Billing, Pricing, Photo и Kafka на приём не влияют; проектный SLO 99,95 % ([§5.1](#51-trip-api)) |
+| Пользователь не платит за сбои платформы | Граница начисления фиксируется моментом запроса `finishRequestedAt` и не сдвигается на время сверки, повторов или сбоя GPS |
+| Самокат не разблокируется без проверок и оплаты | `UNLOCK` отправляется только после проверки доступа, зоны, котировки, lease и `AUTHORIZED` hold; на любой ошибке — компенсации |
+| Saga переживает рестарт любого пода | Состояние — строки `saga_step` в той же БД, захват через `SKIP LOCKED`; компенсации повторяются до 24 ч; критический путь не зависит от Kafka (fallback-опрос) |
+| Не больше одной незавершённой поездки и без потери данных при отказе AZ | PK `user_active_trip`; синхронная реплика Trip DB в другой AZ ([§4.8](#48-репликация-ha-бэкап)) |
+
 **Ключевое решение.** Бизнес-операции Trip API обращаются только к Trip DB. Для проверки JWT API кеширует ключи из JWKS User API и корпоративного IdP. Команда старта или завершения — это одна локальная транзакция: намерение, первый шаг saga и запись идемпотентности. Ответ — `202`. Вызовы для исполнения поездки выполняет Trip Saga Worker. Состояние saga хранится строками `saga_step` в той же БД, поэтому рестарт любого пода не теряет шаг. Поэтому приём завершения поездки не зависит от доступности Fleet, Geofence, Billing и Photo.
 
 **Ссылки:**
@@ -64,7 +74,7 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 
 ---
 
-## 2. Компоненты и код
+## 2. Компоненты (C3)
 
 ### 2.1 Trip API
 
@@ -86,6 +96,12 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 | Trip State Machine & Policies | Допустимые переходы, `PhotoPolicy` (ровно одно из `parkingPhotoId`/`photoSkipReason`), правило `finishRequestedAt`. | — |
 | Trip Write Repository | `INSERT`/`UPDATE` с проверкой `version`, `ON CONFLICT`. | Trip DB (primary) |
 | Trip Read Repository | Точечные чтения — с primary (read-your-writes). История и поиск — с реплики; при лаге > 5 с — с primary. | Trip DB primary / replica |
+
+#### 2.1.1 C4: код компонента Finish Trip Handler
+
+Диаграмма раскрывает компонент внутри Trip API, который принимает `POST /api/v1/trips/{tripId}/finish`. Имена классов описывают проект Kotlin. Здесь фиксируется граница начисления `finishRequestedAt` и проверяется фото парковки. `PhotoPolicy` превращает тело запроса в `ParkingEvidence`: ровно одно из `parkingPhotoId`/`photoSkipReason`, иначе `422 PHOTO_REQUIRED` или `400 VALIDATION_FAILED`. Условный `markEnding` (`UPDATE ... WHERE status = 'ACTIVE'`) пропускает только одно из параллельных завершений. Если он не обновил строку, `TripStateMachine` выбирает код: `404 TRIP_NOT_FOUND`, `409 FINISH_ALREADY_IN_PROGRESS` или `409 TRIP_NOT_ACTIVE`. Граница транзакции — метод `handle()`: `idempotency_record`, переход `ACTIVE→ENDING`, `trip_parking_photo`, FINISH-операция, шаг `LOAD_FINISH_MEASUREMENT` и `trip_transition` фиксируются вместе без сетевых вызовов. Любой `FinishRejected`, в том числе `422 PARKING_PHOTO_INVALID` при уже известном статусе фото, откатывает её целиком. [Исходник PlantUML](../../diagrams/services/trip/c4-finish-trip-handler.puml) · [Запрос завершения](#324-post-apiv1tripstripidfinish--запрос-завершения)
+
+![C4. Классы Finish Trip Handler](../../diagrams/rendered/services/trip/c4-finish-trip-handler.svg)
 
 ### 2.2 Trip Saga Worker
 
@@ -116,11 +132,9 @@ Outbox CDC, Kafka и архивное объектное хранилище — 
 - У каждой зависимости свой bulkhead на под: Billing — 200, Fleet — 200, проверки — 100 одновременных вызовов.
 - Медленный PSP не блокирует `LOCK` других поездок.
 
----
+#### 2.2.1 C4: код компонента Saga Step Executor
 
-### 2.3. Уровень C4. Код Saga Step Executor
-
-Диаграмма раскрывает компонент внутри Trip Saga Worker. Имена классов описывают проект Kotlin. Диспетчер исполняет одну попытку вне транзакции, а фиксация проверяет захват и версию поездки, планирует продолжение или повтор и записывает `TripEnded` при переходе в `ENDED`. [Исходник PlantUML](../../diagrams/services/trip/c4-saga-step-executor.puml) · [Модель исполнения](#371-модель-исполнения)
+Диаграмма раскрывает компонент внутри Trip Saga Worker, через который проходит каждая попытка каждого шага saga; имена классов описывают проект Kotlin. `Scheduler` захватывает пачку шагов (`FOR UPDATE SKIP LOCKED`, `locked_by = $worker`, `locked_until = now() + 30 с`) и передаёт их `SagaStepExecutor`. Тот выбирает `StepHandler` по `stepType` (реализации — Start Saga Steps, Finish Saga Steps, Compensation & Reconciliation) и выполняет **одну** попытку — один внешний вызов вне транзакции БД. Исход (`Completed`, `Waiting`, `Failed`) фиксирует `StepCommitter`. Инвариант компонента: результат шага применяется, только пока под владеет захватом и версия поездки не изменилась, а следующий шаг появляется лишь после COMMIT предыдущего, поэтому у поездки одновременно исполняется не больше одного шага. Граница транзакции — метод `commit()`: `UPDATE saga_step ... WHERE status = 'RUNNING' AND locked_by = $worker` (0 строк → `LostClaim`), `UPDATE trip ... WHERE version = $v` (0 строк → `VersionConflict`), вставка следующего шага, `trip_transition` и при `ENDED` — `TripEnded` в outbox, всё одним коммитом; при `LostClaim` и `VersionConflict` транзакция откатывается, а результат отбрасывается (вызов идемпотентен). Повтор после `Failed` планирует `RetryPolicy` (backoff с jitter, `max_attempts`, `deadline_at`) как строку `RETRY` с `next_run_at` в Trip DB, поэтому он переживает перезапуск пода; исчерпание попыток или дедлайна переводит шаг в `DEAD` с `trip_review` `STEP_DEAD`. [Исходник PlantUML](../../diagrams/services/trip/c4-saga-step-executor.puml) · [Модель исполнения](#371-модель-исполнения)
 
 ![C4. Классы Saga Step Executor](../../diagrams/rendered/services/trip/c4-saga-step-executor.svg)
 
@@ -997,7 +1011,7 @@ INSERT INTO trip_transition (...);
   - `violationEvidenceId`, `reasonCode` и `policyVersion` попадают в `TripEnded.finishCheck`, и Billing решает вопрос о штрафе по своей политике: `FinePolicy` выбирается по `(cityId, reasonCode)` на момент `endedAt`;
   - Trip сам ничего не штрафует.
 
-**Force-release lease оператором — принятое ограничение.** Если оператор освободил lease в Fleet (`POST /admin/v1/leases/{leaseId}/force-release`), Trip об этом **не уведомляется**: события об освобождении lease нет. Trip узнаёт об этом одним из двух способов:
+**Force-release lease оператором — принятый компромисс.** Если оператор освободил lease в Fleet (`POST /admin/v1/leases/{leaseId}/force-release`), Trip об этом **не уведомляется**: события об освобождении lease нет. Trip узнаёт об этом одним из двух способов:
 
 - следующая команда по этому lease получает `409 LEASE_FENCED` (например, `SEND_LOCK`) → поездка уходит в `RECONCILING` и `trip_review`;
 - на сверке (`RECONCILE_*`, повтор `RELEASE_LEASE`) Trip читает `GET /internal/v1/leases/{leaseId}` ([fleet-service.md §3.2.6](fleet-service.md#326-get-internalv1leasesleaseid-добавлен)) и видит `releaseReason = FORCE_RELEASED`; повторный release тоже отвечает `200` с этой причиной.
@@ -1562,10 +1576,12 @@ CREATE TABLE saga_step_p2026_11 PARTITION OF saga_step
 
 ## 5. Масштабирование и отказы
 
+Приём команд (Trip API) и их исполнение (Trip Saga Worker) масштабируются и отказывают раздельно. Отказ соседа влияет только на шаги saga, которым он нужен: старт отменяется до разблокировки и с компенсациями, завершение ждёт с зафиксированной границей начисления, а уже начатые поездки не прерываются.
+
 ### 5.1 Trip API
 
 - **Масштабирование:** stateless, горизонтально, HPA по CPU и p99 (§1).
-- **Ограничения:**
+- **Пределы:**
   - соединения к Trip DB идут через PgBouncer: ~20 клиентских на под, ~60 серверных на всех;
   - горячих строк нет. Конкуренция возможна только в пределах одной поездки (повторное нажатие «завершить») и одного пользователя (PK `user_active_trip`); её решают условные `UPDATE` и уникальные ключи.
 - **Отказы:**
@@ -1583,7 +1599,7 @@ CREATE TABLE saga_step_p2026_11 PARTITION OF saga_step
 - **Масштабирование:**
   - исполнители шагов — любое число подов (`SKIP LOCKED`);
   - Kafka-потребители ограничены числом партиций: 48 / 24 / 24 / 24 / 12 у пяти топиков.
-- **Ограничения:**
+- **Гарантии и пределы:**
   - у одной поездки одновременно исполняется не больше одного шага;
   - пропускная способность Billing ограничена лимитами PSP (см. [Billing](billing-service.md));
   - при исчерпании bulkhead Billing шаги авторизации ждут в очереди и не мешают `LOCK`/`UNLOCK`.
@@ -1618,9 +1634,17 @@ CREATE TABLE saga_step_p2026_11 PARTITION OF saga_step
 ### 5.3 Trip DB
 
 - **Масштабирование:** вертикальное → read replica для чтений → шардирование по бакетам (§4.7).
-- **Ограничения:**
+- **Пределы и обслуживание:**
   - один primary на запись;
   - vacuum таблицы `saga_step` с интенсивными `UPDATE`: `fillfactor 80`, `autovacuum_vacuum_scale_factor = 0.01` для партиций, удаление через `DROP` партиций вместо `DELETE`;
   - рост `inbox_message`: очистка пачками по `ix_inbox_received`;
   - удержание WAL логическим слотом.
 - **Отказы:** failover Patroni ≤ 1 мин (§4.8). Потерю данных при отказе AZ исключает синхронная реплика. Последствия для API и Worker — в §5.1 и §5.2.
+
+### 5.4 Принятые компромиссы
+
+| Компромисс | Почему принят | Мера |
+|---|---|---|
+| Старт fail-closed при недоступности User API, Geofence или Pricing | Старт без проверки доступа, зоны или цены дороже отказа: повтор пользователя дешевле неоплаченной или незаконной поездки | Эти проверки идут до авторизации платежа, поэтому отказ не требует денежных компенсаций; circuit breaker отвечает сразу; решение по `user_access_projection` — отключаемая деградация |
+| О force-release lease Trip не уведомляется событием | Ручная операция редкая; отдельный топик не окупается | Регламент «сначала закрыть поездку»; обнаружение по `409 LEASE_FENCED` или на сверке через `GET /internal/v1/leases/{leaseId}` ([§3.7.4](#374-шаги-завершения)) |
+| Один primary Trip DB на запись | Намерение, шаг saga и идемпотентность фиксируются одной локальной транзакцией | Синхронная реплика, failover ≤ 1 мин; шардирование по бакетам `userId` подготовлено и включается по триггеру ([§4.7](#47-шардирование)) |

@@ -25,6 +25,16 @@
 - не хранит бинарные фото и не проверяет их — это [Photo](photo-service.md);
 - не строит поисковый геоиндекс — это [Discovery](discovery-service.md).
 
+## Сильные стороны сервиса
+
+| Сильная сторона | Чем обеспечена |
+|---|---|
+| Самокат командует только одна поездка | Lease с fencing token `scooter.lease_epoch`: команда с устаревшим токеном отвергается и в Fleet, и на устройстве; PK `scooter_active_lease` исключает два lease на самокат ([§2.1.1](#211-lease-и-fencing-token)) |
+| Команда замку не теряется и не исполняется дважды | Очередь команд в Fleet DB (`SKIP LOCKED`), переотправка неподтверждённых MQTT-сообщений, дедупликация на устройстве по `commandId`; неизвестный исход уходит в сверку `QUERY_STATE`, а не в догадку ([§2.2.2](#222-сверка-query_state-и-карантин)) |
+| 20 000 измерений/с не нагружают OLTP-базу lease и команд | Узкая таблица с HOT-обновлениями, слияние в памяти по партиции и батч-UPSERT раз в секунду; стоящие самокаты не пишутся ([§2.3.1](#231-как-не-перегрузить-fleet-db-телеметрией)) |
+| Отказ канала устройств не списывает деньги впустую | Без пульса MQTT новые lease получают `503 DEVICE_CHANNEL_UNAVAILABLE` ещё до авторизации платежа; начатые поездки продолжаются ([§5.4](#54-отказы-зависимостей)) |
+| Решения о старте опираются только на подписанное измерение | Проекция хранит последнее измерение с подписью Telemetry без переформатирования; Geofence проверяет его независимо |
+
 Числа нагрузки ниже — оценки по единым допущениям A1–A6 ([хранение данных](../data-storage.md#допущения-по-объёмам-условно)):
 
 - 1 млн поездок в сутки, пиковый час — 10 %;
@@ -185,6 +195,12 @@ SQL выдачи lease, приёма команды и release с проверк
    - Решение: `PATCH /admin/v1/damage-reports/{id}` переводит отчёт в `IN_REVIEW`, затем в `CONFIRMED`, `REJECTED`, `DUPLICATE` или `RESOLVED`. Поле `maintenance` (`ENTER`, `EXIT`, `NONE`) управляет снятием самоката с линии.
    - Возврат на линию: `maintenance: EXIT` или `PATCH /admin/v1/scooters/{id}/maintenance {mode: EXIT}`. Если у самоката есть подтверждённые (`CONFIRMED`) и не закрытые критичные отчёты, ответ `409 OPEN_SAFETY_REPORTS`.
 
+#### 2.1.4 C4: код компонента Command Intake Service
+
+Диаграмма раскрывает компонент внутри Fleet API, который исполняет `POST /internal/v1/leases/{leaseId}/commands`. Имена классов описывают проект Kotlin. Command Intake Service выбран потому, что здесь Fleet API держит fencing token: команду замку принимают только от владельца lease и только при `fencingToken`, равном и токену lease, и `scooter.lease_epoch`. `CommandRequestValidator` до транзакции отсекает неверный `commandId` и окно `expiresAt` (`400 VALIDATION_FAILED`). `replayOrNull` по `device_command.request_hash` превращает повтор в `202` с текущим статусом или в `422 IDEMPOTENCY_KEY_REUSED`. `LeaseCommandRepository.advanceForCommand` — условный UPDATE из [§4.4.2](#442-приём-команды-с-проверкой-fencing-token). Если он не затронул строку, `CommandRejectionClassifier` выбирает код в порядке `LEASE_NOT_FOUND`, `LEASE_OWNER_MISMATCH`, `LEASE_FENCED`, `LEASE_EXPIRED`, `LEASE_PHASE_CONFLICT`. Граница транзакции — метод `accept()`: блокировка строки lease держится до COMMIT, а вместе с ней фиксируются `device_command` (`ACCEPTED`), строка очереди `PENDING_SEND`, при `activatedNow` — `IN_USE` и `ScooterAvailabilityChanged` в outbox, а также `pg_notify`. Нарушение `ux_queue_one_lock_cmd` откатывает её целиком с `409 COMMAND_IN_PROGRESS`. [Исходник PlantUML](../../diagrams/services/fleet/c4-command-intake-service.puml) · [Приём команды](#323-post-internalv1leasesleaseidcommands)
+
+![C4. Классы Command Intake Service](../../diagrams/rendered/services/fleet/c4-command-intake-service.svg)
+
 ### 2.2 Fleet Command Worker
 
 ![C3 Fleet Command Worker](../../diagrams/rendered/services/fleet/c3-fleet-command-worker.svg)
@@ -294,6 +310,12 @@ Device State Subscriber обрабатывает два сигнала:
 
 Отдельно каждый экземпляр раз в 5 с пишет `device_channel_status` (подключён ли к EMQX). Fleet API по этой таблице отказывает в новых lease, когда канал устройств недоступен.
 
+#### 2.2.5 C4: код компонента Command State Machine
+
+Диаграмма раскрывает компонент внутри Fleet Command Worker. Имена классов описывают проект Kotlin. Command State Machine выбран потому, что через него проходят все изменения статуса команды: PUBACK, результаты устройства, тайм-ауты и сверка. От него зависит, что Trip получает монотонную последовательность `DeviceCommandUpdated`. `CommandStatus.canMoveTo` задаёт ранги из [§2.2.1](#221-жизненный-цикл-команды), а `DeviceCommandRepository.transitionIfMonotonic` проверяет их условным UPDATE ([§4.4.6](#446-монотонный-переход-статуса-команды)). Если UPDATE не затронул строку, исход `Stale` означает дубль или опоздавший результат: событие не пишется. `LeaseResultApplier` применяет результат к lease только при совпадении `lease_id` и `fencing_token`, а при `UNKNOWN` переводит lease в `QUARANTINED`. Граница транзакции — `apply()`: переход команды, эффект на lease, удаление строки очереди при финальном статусе и outbox фиксируются вместе. Событие пишется только для команд с `leaseId` и статусов начиная с `SENT`, а ручной ack MQTT отправляется после COMMIT. [Исходник PlantUML](../../diagrams/services/fleet/c4-command-state-machine.puml) · [Жизненный цикл команды](#221-жизненный-цикл-команды)
+
+![C4. Классы Command State Machine](../../diagrams/rendered/services/fleet/c4-command-state-machine.svg)
+
 ### 2.3 Fleet Event Worker
 
 ![C3 Fleet Event Worker](../../diagrams/rendered/services/fleet/c3-fleet-event-worker.svg)
@@ -386,6 +408,12 @@ Photo Status Consumer читает `photo.status.v1` и пропускает с�
 4. `UPDATE damage_report_photo SET status = VALIDATED | REJECTED | MISMATCH` — если отчёт уже существует.
 
 Проекция нужна, потому что событие может прийти раньше отчёта; хранится 30 дней. Флаги Photo (`LOW_QUALITY`, `SUSPECTED_REUSE`, `NO_SCOOTER_DETECTED`) не отклоняют отчёт, а показываются оператору.
+
+#### 2.3.5 C4: код компонента Write Decision Policy
+
+Диаграмма раскрывает компонент внутри Fleet Event Worker. Имена классов описывают проект Kotlin. Write Decision Policy выбран потому, что от него зависит нагрузка на Fleet DB: из ~20 000 измерений/с он пропускает в запись около половины ([§2.3.1](#231-как-не-перегрузить-fleet-db-телеметрией)). Для каждого кандидата из `CoalescedWindow` `decide()` сравнивает измерение с `PersistedMeasurement` из `LastPersistedCache` по порогам `WriteThresholds` и возвращает `Write` или `Skip`. Если в кеше записи нет, измерение пишется. В `BatchUpsertWriter` уходят только `Write`, а `AvailabilityTransitionHandler` получает сигнал по каждому измерению: решение о LOW_BATTERY и возврате online не зависит от экономии записи. У политики нет транзакции и SQL, и корректность от неё не зависит: защиту от отката даёт условие `(measured_at, seq)` новее в UPSERT ([§4.4.7](#447-батч-upsert-проекции-измерений)). Граница транзакции — `upsert()`: один батч на экземпляр, offset коммитится после COMMIT, и только после COMMIT обновляется кеш. [Исходник PlantUML](../../diagrams/services/fleet/c4-write-decision-policy.puml) · [Как не перегрузить Fleet DB](#231-как-не-перегрузить-fleet-db-телеметрией)
+
+![C4. Классы Write Decision Policy](../../diagrams/rendered/services/fleet/c4-write-decision-policy.svg)
 
 ## 3. API
 
@@ -1750,12 +1778,14 @@ ALTER TABLE scooter_lease DETACH PARTITION scooter_lease_2025_10 CONCURRENTLY;
 
 ## 5. Масштабирование и отказы
 
+Контейнеры Fleet масштабируются независимо: API — по запросам саги, Command Worker — по очереди команд, Event Worker — по лагу телеметрии. Отказ любой зависимости не нарушает главных гарантий: у самоката не появляется второго хозяина, команда не исполняется дважды, начатые поездки едут дальше, а неизвестные исходы доводит сверка.
+
 ### 5.1 Fleet API
 
 - **Масштабирование.**
   - Под без состояния: HPA по CPU (цель 60 %) и p99 > 100 мс, от 3 до 12 реплик.
   - ~220 RPS в пике (оценка) — это единицы процентов возможностей 3 подов. Запас нужен на всплески и потерю AZ.
-- **Ограничения.**
+- **Пределы и защита.**
   - Пул PgBouncer: 20 клиентских соединений на под, 100 серверных.
   - Конкурентные попытки взять один самокат сериализуются на строке `scooter`. Транзакция короче 5 мс, `lock_timeout` 500 мс.
   - Fallback в Telemetry ограничен bulkhead 50, чтобы медленная Telemetry не съела потоки.
@@ -1767,7 +1797,7 @@ ALTER TABLE scooter_lease DETACH PARTITION scooter_lease_2025_10 CONCURRENTLY;
 - **Масштабирование.**
   - От 2 до 6 экземпляров. Нагрузка мала: ~56 команд/с и ~200 сообщений результатов/с в пике (оценка), поэтому реплики нужны прежде всего для HA.
   - Очередь делят `SKIP LOCKED`, результаты — shared subscription.
-- **Ограничения.**
+- **Гарантии и пределы.**
   - Порядок по самокату обеспечивает `hash_topic`.
   - Не больше одной незавершённой `UNLOCK`/`LOCK` на самокат.
   - Sweeper работает в одном экземпляре (advisory lock); при падении блокировка снимается вместе с сессией.
@@ -1781,17 +1811,17 @@ ALTER TABLE scooter_lease DETACH PARTITION scooter_lease_2025_10 CONCURRENTLY;
 - **Масштабирование.**
   - KEDA по лагу группы `fleet-event-worker` (порог 2 с), от 3 до 96 экземпляров — не больше числа партиций `telemetry.location.v1`.
   - Один экземпляр обрабатывает ~7 000 сообщений/с (оценка).
-- **Ограничения.**
+- **Пределы.**
   - Пропускная способность записи в Fleet DB. Backpressure естественный: offset коммитится после записи.
   - При ребалансе сбрасывается кеш и прогреваются новые партиции; `cooperative-sticky` уменьшает перемещения.
   - Группа общая для `telemetry.location.v1` и `photo.status.v1`, поэтому масштабирование по лагу телеметрии вызывает ребаланс и для фото. Это принятый компромисс; критерий выноса фото в отдельную группу — в [§3.4](#34-потребляемые-события).
 
 ### 5.4 Отказы зависимостей
 
-| Зависимость | Что ломается | Поведение |
+| Зависимость | Что затронуто | Поведение и восстановление |
 |---|---|---|
 | Fleet DB primary (failover ~30 с) | Все записи | Fleet API отвечает `503 DEPENDENCY_UNAVAILABLE` с `Retry-After: 2`, Trip повторяет с тем же `Idempotency-Key`/`commandId`. Command Worker не захватывает очередь и не подтверждает MQTT-результаты, брокер их переотправит. Event Worker ставит партиции на паузу без коммита offset |
-| EMQX (канал устройств) | Доставка команд | Команды принимаются, но не публикуются. Через 15 с без пульса новые lease получают `503 DEVICE_CHANNEL_UNAVAILABLE`, чтобы старт не авторизовал платёж впустую. Неопубликованные команды к дедлайну становятся `EXPIRED`: гарантированно не исполнены, Trip отменяет старт. Опубликованные без ответа — `UNKNOWN`, и после восстановления идёт сверка. Начатые поездки едут дальше; завершение ждёт `LOCK` (операция Trip в `LOCKING`/`RECONCILING`) |
+| EMQX (канал устройств) | Доставка команд | Начатые поездки едут дальше. Команды принимаются, но не публикуются. Через 15 с без пульса новые lease получают `503 DEVICE_CHANNEL_UNAVAILABLE`, чтобы старт не авторизовал платёж впустую. Неопубликованные команды к дедлайну становятся `EXPIRED`: гарантированно не исполнены, Trip отменяет старт. Опубликованные без ответа — `UNKNOWN`, и после восстановления идёт сверка. Завершение ждёт `LOCK` (операция Trip в `LOCKING`/`RECONCILING`) |
 | Kafka | Публикация и чтение событий | Outbox копится в БД (слот держит WAL), события Discovery и Trip задерживаются; у Trip есть резервный опрос `GET /internal/v1/commands/{id}`. Event Worker стоит, проекция стареет. Выдача lease уходит в fallback Telemetry API, Offline Sweeper на паузе (за 30 с нет записей) |
 | Outbox CDC (Debezium) | Публикация событий | Как при отказе Kafka. Партиции outbox не удаляются, пока слот их не прошёл. Алерт по лагу слота |
 | Telemetry API | Fallback измерения | `GET scooter` отдаёт проекцию с честным `measurementAgeMs`. Выдача lease работает, пока проекция свежая (обычный случай), иначе `422 MEASUREMENT_STALE`. Circuit breaker открывается при 50 % ошибок за 20 с |
@@ -1809,3 +1839,12 @@ ALTER TABLE scooter_lease DETACH PARTITION scooter_lease_2025_10 CONCURRENTLY;
 - лаг слота Debezium > 5 мин;
 - нет пульса MQTT ни у одного Command Worker;
 - доля самокатов `OFFLINE` выросла > 5 % за 1 мин.
+
+### 5.5 Принятые компромиссы
+
+| Компромисс | Почему принят | Мера |
+|---|---|---|
+| Общая consumer group для `telemetry.location.v1` и `photo.status.v1` | Одна единица деплоя, метрик лага и DLQ-схемы; статусы фото не срочные | `cooperative-sticky` переназначает только отзываемые партиции; критерий выноса фото в отдельную группу — в [§3.4](#34-потребляемые-события), это изменение конфигурации |
+| О force-release lease Fleet событий не публикует | Ручная операция редкая; отдельный топик ради неё не окупается | Регламент: оператор сначала закрывает поездку в Trip; Trip узнаёт о force-release по `409 LEASE_FENCED` или на сверке через `GET /internal/v1/leases/{leaseId}` ([§3.2.6](#326-get-internalv1leasesleaseid-добавлен)) |
+| Без свежего подписанного измерения lease не выдаётся | Старт без надёжного положения всё равно отклонила бы Geofence | Fallback в Telemetry API с bulkhead; защита Offline Sweeper от массового перевода парка в `OFFLINE` |
+| Один primary Fleet DB на запись | Lease, команды и outbox меняются одной транзакцией | Синхронная реплика и failover; шардирование по `cityId` — по триггеру ([§4.7](#47-шардирование-по-cityid)) |

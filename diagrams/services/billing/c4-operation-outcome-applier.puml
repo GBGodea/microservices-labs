@@ -1,0 +1,113 @@
+@startuml c4-operation-outcome-applier
+!pragma layout smetana
+title C4 — уровень 4: код компонента OperationOutcomeApplier
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+package "OperationOutcomeApplier · Billing Reconciliation Worker · проект Kotlin" {
+  class OperationOutcomeApplier <<@Transactional>> {
+    +apply(outcome: OperationOutcome): ApplyResult
+    -applyToAuthorization(op: PaymentOperation, outcome: OperationOutcome): Unit
+    -applyToPayment(op: PaymentOperation, outcome: OperationOutcome): Unit
+    -explainNoUpdate(key: OperationKey, outcome: OperationOutcome): ApplyResult
+  }
+
+  class OperationOutcome <<data class>> {
+    key: OperationKey
+    status: OperationStatus
+    pspOperationId: String?
+    declineCode: DeclineCode?
+    amount: Money?
+  }
+
+  class OperationKey <<data class>> {
+    tripId: UUID
+    operationType: OperationType
+    operationSeq: Short
+    +{static} parse(merchantReference: String): OperationKey?
+  }
+
+  class OperationTransitions {
+    +canApply(current: OperationStatus, next: OperationStatus): Boolean
+    +authorizationTarget(type: OperationType, next: OperationStatus, cancelRequested: Boolean): AuthorizationStatus?
+  }
+
+  interface ApplyResult <<sealed interface>>
+
+  class Applied <<data class>> {
+    status: OperationStatus
+  }
+
+  class AlreadyApplied <<data object>>
+
+  class Discrepancy <<data class>> {
+    kind = STATUS_MISMATCH
+    ours: OperationStatus
+    psp: OperationStatus
+  }
+}
+
+package "Repositories · Billing Reconciliation Worker" {
+  interface OutcomeRepository {
+    +completeOperation(outcome: OperationOutcome): PaymentOperation?
+    +findOperation(key: OperationKey): PaymentOperation?
+    +transitionAuthorization(authorizationId: UUID, to: AuthorizationStatus, version: Long): Boolean
+    +transitionPayment(paymentId: UUID, to: PaymentStatus, version: Long): Payment?
+    +markFinePaid(fineId: UUID): Boolean
+    +insertDiscrepancy(d: Discrepancy, key: OperationKey): Unit
+  }
+}
+
+package "Ledger & Outbox Writer · Billing Reconciliation Worker" {
+  interface LedgerOutboxWriter {
+    +post(txType: LedgerTxType, entries: List<LedgerEntry>): UUID
+    +paymentStatusChanged(payment: Payment, debtVersion: Long): Unit
+    +fineStatusChanged(fineId: UUID, status: FineStatus): Unit
+  }
+}
+
+OperationOutcomeApplier ..> OperationOutcome : исход от PspEventTranslator, UnknownOutcomeReconciler,\nHoldJanitor, RegistryReconciler
+OperationOutcome --> OperationKey
+OperationOutcomeApplier --> OperationTransitions : монотонный автомат
+OperationOutcomeApplier ..> ApplyResult : возвращает
+ApplyResult <|.. Applied
+ApplyResult <|.. AlreadyApplied
+ApplyResult <|.. Discrepancy
+OperationOutcomeApplier --> OutcomeRepository : условные UPDATE в одной транзакции
+OperationOutcomeApplier --> LedgerOutboxWriter : проводки и события в той же транзакции
+
+note bottom of OperationOutcomeApplier
+  Одна транзакция на исход. completeOperation:
+  UPDATE payment_operation ... WHERE PK = key
+  AND status IN ('REQUESTED','UNKNOWN') RETURNING *.
+  Webhook, запрос статуса и синхронный ответ
+  конкурируют за этот UPDATE: выигрывает один,
+  проигравший получает 0 строк.
+  0 строк → findOperation: тот же исход → AlreadyApplied;
+  у нас DECLINED, PSP сообщает SUCCEEDED → Discrepancy,
+  recon_discrepancy + алерт FINANCE.
+end note
+
+note bottom of LedgerOutboxWriter
+  SUCCEEDED CAPTURE / CHARGE → Dr PSP_CLEARING:{provider}
+  / Cr USER_RECEIVABLE:{userId}, PaymentStatusChanged;
+  CHARGE по платежу FINE → ещё fine PAID
+  и FineStatusChanged(PAID).
+  SUCCEEDED REFUND → Dr REFUNDS_CONTRA / Cr PSP_CLEARING.
+  AUTHORIZE и VOID проводок не создают: меняется
+  только payment_authorization (PENDING_RECONCILIATION →
+  AUTHORIZED / DECLINED; при cancel_requested_at →
+  CANCEL_PENDING; VOID SUCCEEDED → CANCELLED).
+end note
+
+legend bottom
+  UML: прямоугольник — класс либо интерфейс; стрелка — использование;
+  пунктир с треугольником — реализация интерфейса.
+  Пакеты Repositories и Ledger & Outbox Writer — соседние компоненты
+  Billing Reconciliation Worker, показаны только используемые типы.
+  SUCCEEDED и DECLINED финальны (completed_at задан) и не меняются;
+  NOT_EXECUTED (после requested_at + 10 мин) — задание отправляет операцию снова
+  с той же ссылкой InvoiceId и новым X-Request-ID (send_attempts + 1).
+endlegend
+@enduml
