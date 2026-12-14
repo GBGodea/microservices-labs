@@ -31,8 +31,8 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "At least once, партиции по ключу агрегата")
   Container(billing_settlement, "Billing Settlement Worker", "Kotlin, Spring Kafka", "Расчёт и списание по TripEnded")
   Container(billing_recon, "Billing Reconciliation Worker", "Kotlin, Spring Boot", "Сверка осиротевших hold по статусу поездки")
-  ContainerDb(archive, "Archive Store", "Yandex Object Storage (платформа)", "Parquet-архив партиций > 13 мес. (5 лет, SSE, versioning, Object Lock на срок хранения), WAL и бэкапы")
 }
+SystemDb_Ext(archive, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ; бакеты Archive Store (versioning + Object Lock COMPLIANCE): Parquet-архив партиций > 13 мес. (5 лет, SSE, versioning, Object Lock на срок хранения), WAL и бэкапы")
 
 Rel(rider, app, "Использует мобильное приложение")
 Rel(app, gateway, "Старт, завершение, статус, история", "HTTPS/JSON")

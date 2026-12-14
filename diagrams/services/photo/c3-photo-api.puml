@@ -26,7 +26,7 @@ Container_Boundary(api, "Photo API") {
 }
 
 ContainerDb(photo_db, "Photo DB", "PostgreSQL", "Метаданные, задания, удержания, аудит")
-ContainerDb(photo_s3, "Photo Object Storage", "Yandex Object Storage", "scooter-photos-originals, scooter-photos-derivatives")
+SystemDb_Ext(photo_s3, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ: scooter-photos-originals, scooter-photos-derivatives")
 Container(user_api, "User API", "Kotlin, Spring Boot", "JWKS")
 
 Rel(gateway, security, "Пользовательские и admin-запросы", "HTTPS/JSON, JWT")

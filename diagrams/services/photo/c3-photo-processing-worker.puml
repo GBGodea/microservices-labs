@@ -25,7 +25,7 @@ Container_Boundary(worker, "Photo Processing Worker") {
 }
 
 ContainerDb(photo_db, "Photo DB", "PostgreSQL", "Очередь, метаданные, удержания, outbox/inbox")
-ContainerDb(photo_s3, "Photo Object Storage", "Yandex Object Storage", "originals (SSE-KMS, Object Lock), derivatives, отчёты Inventory")
+SystemDb_Ext(photo_s3, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ: originals (SSE-KMS, Object Lock), derivatives, отчёты Inventory")
 
 Rel(kafka, consumers, "Доступ пользователя, штрафы", "Kafka: user.access.v1, billing.fine.v1")
 Rel(consumers, retention, "Удержания по photoIds; удаление по DELETED")

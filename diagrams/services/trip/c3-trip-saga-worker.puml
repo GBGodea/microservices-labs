@@ -29,7 +29,7 @@ Container(billing_api, "Billing API", "Kotlin, Spring Boot", "payment-authorizat
 Container(user_api, "User API", "Kotlin, Spring Boot", "rental-eligibility")
 Container(geo_api, "Geofence API", "Kotlin, Spring Boot, JTS", "geo-checks")
 Container(pricing_api, "Pricing API", "Kotlin, Spring Boot", "quotes, signing-keys")
-ContainerDb(archive, "Archive Store", "Yandex Object Storage (платформа)", "Parquet-архив партиций > 13 мес.")
+SystemDb_Ext(archive, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ; бакеты Archive Store (versioning + Object Lock COMPLIANCE): Parquet-архив партиций > 13 мес.")
 Container(photo_api, "Photo API", "Kotlin, Spring Boot", "GET /internal/v1/photos/{id}")
 
 Rel(kafka, cmd_consumer, "fleet.device-command.v1", "Kafka, group trip-saga-worker")

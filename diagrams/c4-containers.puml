@@ -15,6 +15,7 @@ System_Ext(psp, "CloudPayments (PSP)", "+ hold по токену до 7 дней
 System_Ext(sms, "МТС Exolve (SMS, основной)", "+ самая низкая цена кода, webhook статусов, заявленная доступность 99,9 %; − нет ключа идемпотентности и TTL, имя 10–25 раб. дней (ADR-004)")
 System_Ext(sms_backup, "SMS.ru (SMS, резервный)", "1–5 % трафика OTP и failover; + ttl, защита от pumping по IP, имя за 1–7 раб. дней; − дороже, SLA и расположение ЦОД не раскрыты (ADR-004)")
 System_Ext(idp, "Корпоративный OIDC IdP", "Вход операторов с MFA; JWT с roles[], cityIds[]")
+SystemDb_Ext(s3, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ. Бакеты фото (originals, derivatives) и архивов (Parquet сервисов); + Object Lock / legal hold, SSE-KMS, versioning, STANDARD → COLD / ICE, 3 копии в 3 AZ, SLA 99,98 %, presigned URL; − нет x-amz-checksum-sha256 (Content-MD5), лимиты запросов не опубликованы, квота по умолчанию 1 024 ГБ (ADR-004)")
 
 System_Boundary(platform, "Платформа аренды самокатов") {
   Container(app, "Мобильное приложение", "iOS / Android", "Карта, поездка, фото, оплата")
@@ -54,7 +55,6 @@ System_Boundary(platform, "Платформа аренды самокатов") 
   Boundary(photo_svc, "Photo Service", $type="service") {
     Container(photo_api, "Photo API", "Kotlin, Spring Boot", "Сессии загрузки, presigned URL, метаданные, удержания")
     Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Проверка, превью, дедуп/pHash, ретенция")
-    ContainerDb(s3, "Photo Object Storage", "Yandex Object Storage", "Оригиналы и превью, presigned URL 5–10 мин; + Object Lock / legal hold, SSE-KMS, STANDARD → COLD через 30 сут, 3 копии в 3 AZ, SLA 99,98 %; − нет x-amz-checksum-sha256 (Content-MD5), лимиты запросов не опубликованы, квота по умолчанию 1 024 ГБ (ADR-004)")
     ContainerDb(photo_db, "Photo DB", "PostgreSQL", "Загрузки, метаданные, удержания, задания")
   }
   Boundary(fleet_svc, "Fleet Service", $type="service") {
@@ -72,7 +72,6 @@ System_Boundary(platform, "Платформа аренды самокатов") 
     ContainerQueue(kafka, "Доменные события", "Apache Kafka", "Доставка событий между контейнерами")
     Container(registry, "Schema Registry", "JSON Schema 2020-12", "Версии и совместимость схем событий")
     Container(cdc, "Outbox CDC", "Kafka Connect + Debezium", "Публикует события из WAL")
-    ContainerDb(archive, "Archive Store", "Yandex Object Storage", "Parquet-архивы сервисов; + versioning + Object Lock COMPLIANCE, COLD / ICE; − при блокировке по умолчанию Content-MD5 обязателен для каждой части (ADR-004)")
     Container(secrets, "Секреты и ключи", "Vault Transit / KMS", "Ключи подписи и шифрования")
     Container(monitoring, "Мониторинг", "Prometheus + Alertmanager", "Скрейпит /actuator/prometheus всех контейнеров, оповещения")
   }
@@ -145,8 +144,8 @@ Rel(billing_recon, billing_db, "исходы платежей, сверка; out
 Rel(geo_api, geo_db, "версии зон, проверки, свидетельства; outbox", "SQL")
 Rel(photo_api, photo_db, "сессии, метаданные, удержания", "SQL")
 Rel(photo_worker, photo_db, "статусы, pHash, ретенция; inbox/outbox", "SQL")
-Rel(trip_worker, archive, "Архив поездок", "S3 API")
-Rel(billing_recon, archive, "Архив платежей и webhook", "S3 API")
+Rel(trip_worker, s3, "Архив поездок", "S3 API")
+Rel(billing_recon, s3, "Архив платежей и webhook", "S3 API")
 Rel(trip_db, cdc, "WAL с outbox_event", "logical replication", $tags="event")
 Rel(cdc, kafka, "публикует события", "Kafka", $tags="event")
 

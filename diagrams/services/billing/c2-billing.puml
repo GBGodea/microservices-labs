@@ -25,13 +25,13 @@ System_Boundary(platform, "Платформа аренды самокатов") 
     ContainerDb(billing_db, "Billing DB", "PostgreSQL 17", "Авторизации, операции PSP, платежи, штрафы, журнал проводок (double-entry), outbox/inbox; sync-реплика + read replica")
   }
 
-  ContainerDb(billing_archive, "Billing Archive (бакет Archive Store)", "Yandex Object Storage (платформа), versioning + Object Lock (compliance)", "Parquet-архив проводок и операций ≥ 5 лет после отчётного года, сырые webhook и реестры")
 
   Container(cdc, "Outbox CDC", "Kafka Connect + Debezium", "Читает outbox из WAL, публикует в Kafka")
   ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "trip.lifecycle.v1, user.access.v1, billing.payment-status.v1, billing.fine.v1")
   Container(user_worker, "User Worker", "Kotlin, Spring Kafka", "Финансовые ограничения → статус доступа; публикует UserAccessChanged")
   Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Удержание фото-доказательств штрафов")
 }
+SystemDb_Ext(billing_archive, "Yandex Object Storage (S3)", "Внешнее объектное хранилище, регион РФ; бакеты Archive Store (versioning + Object Lock COMPLIANCE): Parquet-архив проводок и операций ≥ 5 лет после отчётного года, сырые webhook и реестры")
 
 Rel(rider, app, "Использует мобильное приложение")
 Rel(app, gateway, "Карты, платежи, штрафы, долг", "HTTPS/JSON")

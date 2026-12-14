@@ -52,14 +52,14 @@ System_Boundary(platform, "Платформа аренды самокатов") 
     Container(photo_api, "Photo API", "Kotlin, Spring Boot", "Сессии загрузки, presigned URL, удержания")
     Container(photo_worker, "Photo Processing Worker", "Kotlin, Spring Boot", "Проверка, превью, дедуп, ретенция")
     ContainerDb(photo_db, "Photo DB", "PostgreSQL", "photo — помесячные партиции, photo_retention_hold, photo_phash, photo_processing_job; не шардируется (по триггеру — ownerUserId, бакет в последнем байте photoId)")
-    ContainerDb(s3, "Photo Object Storage", "Yandex Object Storage (регион РФ)", "scooter-photos-originals (SSE-KMS, Object Lock), scooter-photos-derivatives")
   }
 
-  ContainerDb(archive, "Archive Store (платформенное архивное хранилище)", "Yandex Object Storage (регион РФ); SSE, versioning + Object Lock на срок хранения", "Parquet + манифест SHA-256: trip-archive/ (Trip, старше 13 мес., 5 лет), Billing Archive (compliance, 5 лет после отчётного года; сырые webhook, реестры PSP); также архивы Fleet, Pricing, Geofence (data-storage §6.4)")
 
   Container(cdc, "Outbox CDC", "Kafka Connect + Debezium Outbox Event Router", "Читает outbox_event из WAL, публикует в топик из поля topic")
   ContainerQueue(kafka, "Доменные события", "Apache Kafka + Schema Registry", "10 топиков — см. c4-events")
 }
+
+SystemDb_Ext(s3, "Yandex Object Storage (S3)", "Внешнее хранилище, регион РФ; SSE / SSE-KMS, versioning + Object Lock. Фото: scooter-photos-originals (Object Lock), scooter-photos-derivatives. Архивы Parquet + манифест SHA-256: trip-archive/ (старше 13 мес., 5 лет), billing-archive/ (compliance, 5 лет после отчётного года; сырые webhook, реестры PSP); также Fleet, Pricing, Geofence (data-storage §6.4)")
 
 ' --- Контейнеры -> собственные хранилища
 Rel(user_api, user_db, "аккаунты, сессии, OTP; outbox", "SQL")
@@ -82,8 +82,8 @@ Rel(photo_api, photo_db, "сессии, метаданные, удержания
 Rel(photo_worker, photo_db, "статусы, pHash, ретенция; inbox/outbox", "SQL")
 Rel(photo_api, s3, "HEAD объекта; presign", "S3 API")
 Rel(photo_worker, s3, "оригинал → превью; удаление", "S3 API")
-Rel(trip_worker, archive, "Parquet-выгрузка партиций старше 13 мес. (Scheduler)", "S3 API")
-Rel(billing_recon, archive, "Parquet-архив партиций, сырые webhook (PartitionArchiver)", "S3 API")
+Rel(trip_worker, s3, "Parquet-выгрузка партиций старше 13 мес. (Scheduler)", "S3 API")
+Rel(billing_recon, s3, "Parquet-архив партиций, сырые webhook (PartitionArchiver)", "S3 API")
 
 ' --- Outbox CDC: WAL -> Kafka
 Rel_U(cdc, user_db, "читает outbox_event", "WAL", $tags="cdc")
