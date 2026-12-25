@@ -3,6 +3,7 @@ title Состояния заказа на лицензию
 hide empty description
 skinparam shadowing false
 skinparam defaultFontName SansSerif
+skinparam defaultFontSize 12
 skinparam ArrowColor #395670
 skinparam state {
   BackgroundColor #EAF2FB
@@ -15,6 +16,7 @@ state RESOLVING #FFF4D8
 state ISSUING
 state COMPLETED #D7F2E4
 state REFUNDING #FFE4D6
+state REFUND_REVIEW #FFF4D8
 state RELEASING #FFE4D6
 state CANCELLED #FBD5CA
 
@@ -29,6 +31,8 @@ COMPLETED --> [*]
 
 ACTIVATING --> REFUNDING : ActivationRejected / Refund
 RESOLVING --> REFUNDING : ActivationRejected / Refund
+REFUNDING --> REFUND_REVIEW : RefundReviewRequired
+REFUND_REVIEW --> RELEASING : Refunded / ReleaseKey
 REFUNDING --> RELEASING : Refunded / ReleaseKey
 CHARGING --> RELEASING : ChargeDeclined / ReleaseKey
 RELEASING --> CANCELLED : KeyReleased / CancelOrder
@@ -37,7 +41,7 @@ CANCELLED --> [*]
 
 legend bottom
   Событие / действие Order
-  Повтор команды сохраняет состояние и commandId.
+  В REFUND_REVIEW резерв удерживается до подтверждения выплаты.
   Поздний ответ на предыдущий шаг не меняет заказ.
 endlegend
 @enduml
