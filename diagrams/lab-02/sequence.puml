@@ -1,0 +1,57 @@
+@startuml sequence
+title Покупка лицензии ПО · вариант 449
+hide footbox
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam sequence {
+  ArrowColor #304861
+  LifeLineBorderColor #8296A8
+  ParticipantBackgroundColor #EAF2FB
+  ParticipantBorderColor #426786
+  GroupBorderColor #8194A6
+  GroupHeaderFontColor #183B55
+}
+actor "Покупатель" as C
+participant "Order\nоркестратор" as O #D2E9FC
+participant LicensePool as L
+participant Payment as P
+participant Activation as A
+legend top
+  Между сервисами команды и результаты проходят через RabbitMQ.
+  Сплошная стрелка — команда, пунктирная — результат.
+endlegend
+autonumber
+== Создание заказа и резерв ==
+C -> O : POST /orders · Idempotency-Key
+O -> O : Создать заказ и записать ReserveKey в outbox
+O --> C : 202 Accepted · orderId
+O ->> L : ReserveKey(orderId, productId, buyerId)
+L -> L : AVAILABLE → RESERVED
+L -->> O : KeyReserved(reservationId, keyId)
+== Списание и активация ==
+O ->> P : Charge(orderId, amount, currency)
+P -> P : Подтвердить списание у провайдера
+P -->> O : Charged(paymentId)
+O ->> A : Activate(reservationId, keyId, orderId, buyerId)
+opt Нет ответа за 30 секунд
+  O ->> A : ResolveActivation(reservationId)
+  A -> A : Найти привязку или закрыть попытку
+end
+alt #EDF9F3 Лицензия активна
+  A -->> O : Activated(licenseId)
+  O ->> L : MarkIssued(orderId, reservationId)
+  L -->> O : KeyIssued
+  O -> O : COMPLETED
+  C -> O : GET /orders/{orderId}
+  O --> C : COMPLETED · licenseId
+else #FFF1E9 Попытка окончательно закрыта
+  A -->> O : ActivationRejected(reason)
+  O ->> P : Refund(paymentId)
+  P -->> O : Refunded
+  O ->> L : ReleaseKey(orderId, reservationId)
+  L -->> O : KeyReleased
+  O -> O : CancelOrder → CANCELLED
+  C -> O : GET /orders/{orderId}
+  O --> C : CANCELLED · причина отмены
+end
+@enduml

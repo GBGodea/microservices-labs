@@ -1,0 +1,43 @@
+@startuml state-machine
+title Состояния заказа на лицензию
+hide empty description
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam ArrowColor #395670
+skinparam state {
+  BackgroundColor #EAF2FB
+  BorderColor #426786
+}
+state RESERVING
+state CHARGING
+state ACTIVATING
+state RESOLVING #FFF4D8
+state ISSUING
+state COMPLETED #D7F2E4
+state REFUNDING #FFE4D6
+state RELEASING #FFE4D6
+state CANCELLED #FBD5CA
+
+[*] --> RESERVING : Создать заказ / ReserveKey
+RESERVING --> CHARGING : KeyReserved / Charge
+CHARGING --> ACTIVATING : Charged / Activate
+ACTIVATING --> RESOLVING : 30 с без ответа / ResolveActivation
+ACTIVATING --> ISSUING : Activated / MarkIssued
+RESOLVING --> ISSUING : Activated / MarkIssued
+ISSUING --> COMPLETED : KeyIssued
+COMPLETED --> [*]
+
+ACTIVATING --> REFUNDING : ActivationRejected / Refund
+RESOLVING --> REFUNDING : ActivationRejected / Refund
+REFUNDING --> RELEASING : Refunded / ReleaseKey
+CHARGING --> RELEASING : ChargeDeclined / ReleaseKey
+RELEASING --> CANCELLED : KeyReleased / CancelOrder
+RESERVING --> CANCELLED : NoKey / CancelOrder
+CANCELLED --> [*]
+
+legend bottom
+  Событие / действие Order
+  Повтор команды сохраняет состояние и commandId.
+  Поздний ответ на предыдущий шаг не меняет заказ.
+endlegend
+@enduml
