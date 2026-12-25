@@ -1,0 +1,107 @@
+@startuml sequence
+title Покупка лицензии — списание, активация и компенсации
+hide footbox
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 12
+skinparam maxMessageSize 235
+skinparam BoxPadding 6
+autonumber
+
+actor "Покупатель /\nприложение" as C
+box "Order" #EEF4FB
+  participant "Order API" as API
+  database "Order DB" as DB
+  participant "Saga Worker" as O
+end box
+participant LicensePool as L
+participant Activation as A
+participant Payment as P
+participant "CloudPayments\n(внешний PSP)" as PSP
+actor "Оператор" as Op
+
+== Приём заказа и резерв ключа ==
+C -> API : POST /orders {productId, paymentMethodId}\nIdempotency-Key
+API -> DB : COMMIT заказа, RESERVING,\nкоманды ReserveKey в outbox
+API --> C : 202 Accepted, orderId
+O -> DB : Прочитать неотправленные команды
+DB --> O : Запись outbox
+note over O,P
+  Двойной наконечник — сообщение через RabbitMQ.
+  Переход Saga и следующая команда записываются вместе.
+  Показан случай успешного резерва и списания.
+end note
+O ->> L : ReserveKey(productId, buyerId)
+L -> L : AVAILABLE → RESERVED
+L -->> O : KeyReserved(reservationId, keyId)
+
+== Списание с привязанной карты ==
+O ->> P : Charge(buyerId, paymentMethodId, amountMinor, currency)
+P -> P : Проверить владельца и терминал,\nсохранить PENDING
+P -> PSP : POST /payments/tokens/charge\nInvoiceId = orderId
+alt Списание подтверждено
+  PSP --> P : Completed, TransactionId
+else Ответ потерян
+  P -> PSP : POST /v2/payments/find по InvoiceId
+  PSP --> P : Подтверждение исходного списания
+end
+P -->> O : Charged(paymentId)
+
+== Активация и проверка права ==
+O ->> A : Activate(reservationId, keyId, productId, buyerId)
+alt Обычный путь без срабатывания таймера
+  A -> L : GET /internal/reservations/{reservationId}
+  L --> A : orderId, keyId, productId, buyerId, RESERVED
+  A -> A : Сверить резерв и записать исход\nпод блокировкой попытки
+else За 30 с нет ответа
+  O -> DB : ACTIVATING → RESOLVING и outbox\nпри совпадении версии
+  O ->> A : ResolveActivation с теми же данными
+  A -> A : Под той же блокировкой прочитать\nисход или закрыть попытку
+  note over O,A
+    Если сверка опередила Activate, попытка закрыта.
+    Поздняя Activate вернёт сохранённый отказ.
+    Order ждёт ответ именно на ResolveActivation.
+  end note
+end
+alt Право создано
+  A -->> O : Activated(licenseId)
+  O ->> L : MarkIssued(reservationId, keyId)
+  L -->> O : KeyIssued
+  O -> DB : COMMIT COMPLETED
+else Активация окончательно отклонена
+  A -->> O : ActivationRejected(reason)
+  O ->> P : Refund(paymentId)
+  P -> PSP : POST /payments/refund\nTransactionId списания, Amount
+  alt Полный возврат подтверждён
+    PSP --> P : Success, TransactionId возврата
+  else Ответ потерян, возврат выполнен
+    P -> PSP : POST /v2/payments/find по InvoiceId
+    PSP --> P : Последняя операция
+    PSP -> P : Refund с PaymentTransactionId
+    P -> P : Проверить подпись, связь и сумму
+  else Подтверждён отказ в возврате
+    PSP --> P : Отказ без движения денег
+    P -->> O : RefundReviewRequired(caseId, reason)
+    O -> DB : COMMIT REFUND_REVIEW
+    P -> Op : Передать номер дела
+    Op -> PSP : Сверить реестр и устранить причину
+    PSP --> Op : Выплаты нет, отказ окончательный
+    Op -> P : Разрешить попытку по caseId и версии
+    P -> PSP : POST /payments/refund\nНовый X-Request-ID
+    PSP --> P : Полный возврат подтверждён
+  end
+  alt Доставлено подтверждение возврата
+    P -->> O : Refunded(refundId)
+  else В REFUND_REVIEW ответ потерян
+    O -> P : GET /internal/refunds/by-payment/{paymentId}
+    P --> O : REFUNDED, refundId, orderId
+  end
+  O ->> L : ReleaseKey(reservationId, keyId)
+  L -->> O : KeyReleased
+  O -> DB : CancelOrder, COMMIT CANCELLED
+end
+C -> API : GET /orders/{orderId}
+API -> DB : Получить заказ владельца
+DB --> API : Статус и результат
+API --> C : COMPLETED и licenseId либо CANCELLED и причина
+@enduml
