@@ -24,6 +24,7 @@ actor "Оператор" as Op
 C -> API : POST /orders {productId, paymentMethodId}\nIdempotency-Key
 API -> DB : COMMIT заказа, RESERVING,\nкоманды ReserveKey в outbox
 API --> C : 202 Accepted, orderId
+O -> DB : Прочитать неотправленные команды
 DB --> O : Запись outbox
 note over O,P
   Двойной наконечник — сообщение через RabbitMQ.
@@ -48,12 +49,19 @@ P -->> O : Charged(paymentId)
 
 == Активация и проверка права ==
 O ->> A : Activate(reservationId, keyId, productId, buyerId)
-A -> L : GET /internal/reservations/{reservationId}
-L --> A : orderId, keyId, productId, buyerId, RESERVED
-A -> A : Проверить резерв и зафиксировать\nисход под блокировкой попытки
-opt Нет ответа за 30 с
+alt Обычный путь без срабатывания таймера
+  A -> L : GET /internal/reservations/{reservationId}
+  L --> A : orderId, keyId, productId, buyerId, RESERVED
+  A -> A : Сверить резерв и записать исход\nпод блокировкой попытки
+else За 30 с нет ответа
+  O -> DB : ACTIVATING → RESOLVING и outbox\nпри совпадении версии
   O ->> A : ResolveActivation с теми же данными
-  A -> A : Проверить результат или закрыть попытку
+  A -> A : Под той же блокировкой прочитать\nисход или закрыть попытку
+  note over O,A
+    Если сверка опередила Activate, попытка закрыта.
+    Поздняя Activate вернёт сохранённый отказ.
+    Order ждёт ответ именно на ResolveActivation.
+  end note
 end
 alt Право создано
   A -->> O : Activated(licenseId)
@@ -75,14 +83,19 @@ else Активация окончательно отклонена
     PSP --> P : Отказ без движения денег
     P -->> O : RefundReviewRequired(caseId, reason)
     O -> DB : COMMIT REFUND_REVIEW
-    P -> Op : Открыть дело
+    P -> Op : Передать номер дела
     Op -> PSP : Сверить реестр и устранить причину
     PSP --> Op : Выплаты нет, отказ окончательный
-    Op -> P : Разрешить новую попытку
+    Op -> P : Разрешить попытку по caseId и версии
     P -> PSP : POST /payments/refund\nНовый X-Request-ID
     PSP --> P : Полный возврат подтверждён
   end
-  P -->> O : Refunded(refundId)
+  alt Доставлено подтверждение возврата
+    P -->> O : Refunded(refundId)
+  else В REFUND_REVIEW ответ потерян
+    O -> P : GET /internal/refunds/by-payment/{paymentId}
+    P --> O : REFUNDED, refundId, orderId
+  end
   O ->> L : ReleaseKey(reservationId, keyId)
   L -->> O : KeyReleased
   O -> DB : CancelOrder, COMMIT CANCELLED

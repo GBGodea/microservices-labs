@@ -32,7 +32,7 @@ if (Результат резерва?) then (KeyReserved)
         #FFF4D8:Payment · Сверить реестр с оператором\nПри подтверждённом отказе без выплаты\nразрешить новую попытку;
       else (нет)
       endif
-      #FFE4D6:Дождаться Refunded;
+      #FFE4D6:Подтвердить Refunded по сообщению\nили по статусу возврата в Payment;
     endif
   else (ChargeDeclined)
   endif
