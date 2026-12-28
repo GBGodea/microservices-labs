@@ -1,0 +1,49 @@
+@startuml saga
+title Покупка лицензии — прямые шаги и компенсации Saga
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 12
+skinparam ArrowColor #395670
+skinparam activity {
+  BackgroundColor #EAF2FB
+  BorderColor #426786
+  DiamondBackgroundColor #FFF4D8
+  DiamondBorderColor #AA8035
+}
+start
+:Order · Создать заказ;
+:LicensePool · ReserveKey;
+if (Результат резерва?) then (KeyReserved)
+  :Payment · Charge;
+  if (Результат списания?) then (Charged)
+    :Activation · Activate;
+    if (Ответ за 30 секунд?) then (нет)
+      :Activation · ResolveActivation\nПодтвердить право или закрыть попытку;
+    else (да)
+    endif
+    if (Итог активации?) then (Activated)
+      :LicensePool · MarkIssued\nДождаться KeyIssued;
+      #D7F2E4:Order · Завершить заказ;
+      stop
+    else (ActivationRejected)
+      #FFE4D6:Payment · Refund;
+      if (Требуется ручная сверка?) then (да)
+        #FFF4D8:Order · REFUND_REVIEW\nУдерживать резерв;
+        #FFF4D8:Payment · Сверить реестр с оператором\nПри подтверждённом отказе без выплаты\nразрешить новую попытку;
+      else (нет)
+      endif
+      #FFE4D6:Подтвердить Refunded по сообщению\nили по статусу возврата в Payment;
+    endif
+  else (ChargeDeclined)
+  endif
+  #FFE4D6:LicensePool · ReleaseKey\nДождаться KeyReleased;
+else (NoKey)
+endif
+#FFE4D6:Order · CancelOrder;
+stop
+legend bottom
+  <back:#EAF2FB> Прямой шаг </back>    <back:#FFE4D6> Компенсация </back>
+  Неизвестный исход платежа требует сверки.
+  При ручной сверке автоматическая выплата запрещена.
+endlegend
+@enduml
